@@ -1,0 +1,11 @@
+# Python environment and caches
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Kokoro voice model (~350 MB) - fetched by scripts/download_models.py
+models/
+
+# Local logs
+*.log

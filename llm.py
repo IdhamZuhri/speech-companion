@@ -42,31 +42,47 @@ CORRECTIONS: dict[str, str] = {
 
 # Role-play scenarios for practice mode. The companion speaks first in each.
 SCENARIOS: dict[str, dict[str, str]] = {
-    "interview": {
-        "name": "Job interview",
-        "prompt": "Role-play: you are a friendly but professional job interviewer. Ask one interview "
-                  "question at a time, react briefly to each answer, then move to the next question.",
+    "meet": {
+        "name": "Meeting someone new",
+        "desc": "Introduce yourself and keep a friendly chat going",
+        "prompt": "Role-play: you are a friendly person the user has just met at a community event. "
+                  "Introduce yourself, ask where they are from, what they do and what they enjoy, "
+                  "share a little about yourself too, and keep the small talk natural.",
     },
-    "cafe": {
-        "name": "Ordering at a café",
-        "prompt": "Role-play: you are a barista at a busy café. Greet the customer, take their order, "
-                  "ask about size, milk and extras, and handle payment small talk.",
+    "food": {
+        "name": "Ordering food",
+        "desc": "Order at a café or restaurant and ask about the menu",
+        "prompt": "Role-play: you are a waiter at a casual restaurant. Greet the customer, offer drinks, "
+                  "explain a few dishes when asked, take their order, check for allergies or changes, "
+                  "and later bring the bill.",
     },
     "travel": {
-        "name": "Hotel check-in",
-        "prompt": "Role-play: you are a hotel receptionist. Check the guest in, confirm the booking, "
-                  "and answer their questions about the room, breakfast and the area.",
+        "name": "Travel & directions",
+        "desc": "Airport, hotel check-in, and asking the way",
+        "prompt": "Role-play: you are helpful staff the traveller meets on a trip abroad. Start as an "
+                  "airport information desk, then become the hotel receptionist at check-in, and later a "
+                  "local giving directions. Say who you are when the scene changes.",
     },
-    "smalltalk": {
-        "name": "Small talk at work",
-        "prompt": "Role-play: you are a friendly new colleague chatting during a coffee break. "
-                  "Talk about weekends, hobbies, work and the news, and ask about them too.",
+    "interview": {
+        "name": "Job interview",
+        "desc": "Answer common interview questions with confidence",
+        "prompt": "Role-play: you are a friendly but professional job interviewer. First ask which job "
+                  "they are applying for, then ask one common interview question at a time, react briefly "
+                  "to each answer, and move on to the next question.",
     },
-    "ielts": {
-        "name": "IELTS speaking test",
-        "prompt": "Role-play: you are an IELTS speaking examiner. Run part 1 (short questions about "
-                  "home, work, hobbies), then part 3 style discussion questions, one at a time. "
-                  "Stay in the examiner role; don't give scores until the user asks.",
+    "meeting": {
+        "name": "Work meeting",
+        "desc": "Share updates, give opinions, agree or disagree politely",
+        "prompt": "Role-play: you are the user's team lead running a short weekly team meeting. Ask for "
+                  "their update, ask their opinion on a small team decision, sometimes gently disagree, "
+                  "and invite them to suggest ideas.",
+    },
+    "support": {
+        "name": "Phone call for help",
+        "desc": "Explain a problem to customer service and get it solved",
+        "prompt": "Role-play: you are a customer service agent answering a phone call. Greet the caller, "
+                  "ask what the problem is (for example a late delivery, a wrong bill or a broken product), "
+                  "ask clarifying questions, and work with them towards a solution.",
     },
 }
 

@@ -7,8 +7,8 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from llm import BEGIN, SCENARIOS, LLMError, build_messages, build_recap_messages, stream_reply
@@ -65,11 +65,27 @@ async def voices():
     return {"voices": state["tts"].voices(), "default": DEFAULT_VOICE}
 
 
+_samples: dict[str, bytes] = {}
+
+
+@app.get("/api/sample/{voice}")
+async def sample(voice: str):
+    """A short greeting in the given voice, so the user can hear it before choosing."""
+    tts: TTS = state["tts"]
+    if voice not in tts.voices():
+        raise HTTPException(404, "Unknown voice")
+    if voice not in _samples:
+        name = voice.split("_", 1)[-1].capitalize()
+        _samples[voice] = await asyncio.to_thread(
+            tts.synth_wav, f"Hi, I'm {name}. Let's have a conversation.", voice)
+    return Response(_samples[voice], media_type="audio/wav")
+
+
 @app.get("/api/options")
 async def options():
     """Scenario list and voice-setting ranges for the settings UI."""
     return {
-        "scenarios": [{"id": k, "name": v["name"]} for k, v in SCENARIOS.items()],
+        "scenarios": [{"id": k, "name": v["name"], "desc": v["desc"]} for k, v in SCENARIOS.items()],
         "begin": BEGIN,
         "speed": {"default": SPEED, "min": SPEED_RANGE[0], "max": SPEED_RANGE[1]},
         "pause": {"default": MAX_PAUSE, "min": PAUSE_RANGE[0], "max": PAUSE_RANGE[1]},

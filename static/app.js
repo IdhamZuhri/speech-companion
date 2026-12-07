@@ -1,6 +1,7 @@
 // Speech Companion front end: conversation UI, auto-send for dictation, gapless voice playback, live companion visual.
 const $ = (s) => document.querySelector(s);
-const chat = $("#chat"), input = $("#input"), voiceSel = $("#voice"), statusText = $("#status-text");
+const chat = $("#chat"), input = $("#input"), statusText = $("#status-text");
+let voice = localStorage.voice || "af_heart";  // chosen Kokoro voice id
 
 // Wait this long after dictation stops before sending. A paste arrives all at once, so it can be
 // short; keystroke-typed dictation arrives in bursts and needs a little longer to be sure it ended.
@@ -11,7 +12,7 @@ const BURST_CHARS = 15, BURST_WINDOW_MS = 100;  // keystroke-typed dictation det
 const COPY = {
   practice: {
     title: "Let's <em>talk</em>.",
-    blurb: "Say anything at all, or pick a role-play below. You'll get corrections when they help, and a question to keep you speaking.",
+    blurb: "Say anything at all, or practise a real situation below.",
     chips: ["Tell me about your weekend", "Describe your dream job", "What did you eat today?"],
   },
   think: {
@@ -172,10 +173,11 @@ function showEmpty() {
   document.body.classList.remove("has-chat");
   const c = COPY[mode];
   const roles = mode === "practice" && options.scenarios.length ? `
-      <p class="chips-label">Or role-play</p>
-      <div class="chips">${options.scenarios.map((s) => `
-        <button class="chip role" data-scenario="${s.id}">
-          <svg class="ico" aria-hidden="true"><use href="#i-mask"/></svg>${escapeHtml(s.name)}
+      <p class="chips-label">Or practise a real situation</p>
+      <div class="roles">${options.scenarios.map((s) => `
+        <button class="role" data-scenario="${s.id}">
+          <span class="role-name">${escapeHtml(s.name)}</span>
+          <span class="role-desc">${escapeHtml(s.desc || "")}</span>
         </button>`).join("")}</div>` : "";
   chat.innerHTML = `
     <div class="empty">
@@ -184,8 +186,8 @@ function showEmpty() {
       <div class="chips">${c.chips.map((t) => `<button class="chip">${t}</button>`).join("")}</div>
       ${roles}
     </div>`;
-  chat.querySelectorAll(".chip:not(.role)").forEach((b) => b.addEventListener("click", () => send(b.textContent)));
-  chat.querySelectorAll(".chip.role").forEach((b) => b.addEventListener("click", () => startScenario(b.dataset.scenario)));
+  chat.querySelectorAll(".chip").forEach((b) => b.addEventListener("click", () => send(b.textContent)));
+  chat.querySelectorAll(".role").forEach((b) => b.addEventListener("click", () => startScenario(b.dataset.scenario)));
 }
 
 const userTurns = () => history.filter((m) => m.role === "user" && m.content !== options.begin).length;
@@ -218,7 +220,7 @@ function request(kind) {
   current = { turn, el, body, text: "", clips: [], done: false, btn, recap };
   btn.onclick = ((clips) => () => { replay(clips); input.focus(); })(current.clips);
   ws.send(JSON.stringify({
-    type: kind, turn, mode, history, voice: voiceSel.value,
+    type: kind, turn, mode, history, voice,
     speed: settings.speed ?? options.speed.default, pause: settings.pause ?? options.pause.default,
     correction: settings.correction, scenario: mode === "practice" ? scenario : null,
   }));
@@ -339,7 +341,7 @@ function openPanel(open) {
   settingsBtn.setAttribute("aria-expanded", open);
   if (!open) input.focus();
 }
-settingsBtn.addEventListener("click", (e) => { e.stopPropagation(); openPanel(panel.hidden); });
+settingsBtn.addEventListener("click", (e) => { e.stopPropagation(); openVoiceMenu(false, false); openPanel(panel.hidden); });
 document.addEventListener("click", (e) => { if (!panel.hidden && !panel.contains(e.target)) openPanel(false); });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !panel.hidden) openPanel(false); });
 
@@ -390,22 +392,100 @@ $("#start-btn").addEventListener("click", () => {
 
 // Keep the text box focused so OpenWhispr always types into it.
 window.addEventListener("focus", () => input.focus());
-voiceSel.addEventListener("change", () => { localStorage.voice = voiceSel.value; input.focus(); });
+// ---------- voice menu ----------
+// Kokoro ids look like "af_heart": a/b = American/British, f/m = female/male, then the name.
+const voiceMenu = $("#voice-menu"), voiceBtn = $("#voice-btn");
+const voiceName = (v) => v.slice(3).replace(/^\w/, (c) => c.toUpperCase());
+const voiceTag = (v) => ({ a: "US", b: "UK" }[v[0]] || "");
+const GROUPS = [["af", "American · Female"], ["am", "American · Male"], ["bf", "British · Female"], ["bm", "British · Male"]];
+let sampleAudio = null;
 
-// "af_heart" -> "Heart · American female"
-function voiceLabel(v) {
-  const accent = { a: "American", b: "British" }[v[0]] || "";
-  const gender = { f: "female", m: "male" }[v[1]] || "";
-  const name = v.slice(3).replace(/^\w/, (c) => c.toUpperCase());
-  return `${name} · ${accent} ${gender}`.trim();
+function showVoice() {
+  $("#voice-name").textContent = voiceName(voice);
+  $("#voice-tag").textContent = voiceTag(voice);
+  voiceMenu.querySelectorAll(".voice-opt").forEach((o) => o.setAttribute("aria-selected", o.dataset.voice === voice));
 }
 
+function buildVoiceMenu(voices) {
+  voiceMenu.innerHTML = GROUPS.map(([prefix, label]) => {
+    const list = voices.filter((v) => v.startsWith(prefix));
+    if (!list.length) return "";
+    return `<div class="voice-group" role="presentation">${label}</div>` + list.map((v) => `
+      <div class="voice-opt" role="option" id="opt-${v}" data-voice="${v}" tabindex="-1" aria-selected="false">
+        <svg class="ico check" aria-hidden="true"><use href="#i-check"/></svg>
+        <span class="opt-name">${voiceName(v)}</span>
+        <span class="sample" role="button" aria-label="Hear ${voiceName(v)}" title="Hear a sample">
+          <svg class="ico" aria-hidden="true"><use href="#i-triangle"/></svg>
+        </span>
+      </div>`).join("");
+  }).join("");
+  showVoice();
+}
+
+function playSample(v, el) {
+  sampleAudio?.pause();
+  voiceMenu.querySelectorAll(".sample.playing").forEach((s) => s.classList.remove("playing"));
+  sampleAudio = new Audio(`/api/sample/${v}`);
+  el?.classList.add("playing");
+  sampleAudio.onended = sampleAudio.onerror = () => el?.classList.remove("playing");
+  sampleAudio.play().catch(() => el?.classList.remove("playing"));
+}
+
+function chooseVoice(v) {
+  voice = v; localStorage.voice = v;
+  showVoice();
+  openVoiceMenu(false);
+}
+
+const options_ = () => [...voiceMenu.querySelectorAll(".voice-opt")];
+function focusOption(el) {
+  options_().forEach((o) => o.classList.toggle("active", o === el));
+  el?.focus();
+  el?.scrollIntoView({ block: "nearest" });
+}
+
+function openVoiceMenu(open, refocus = true) {
+  if (open === !voiceMenu.hidden) return;
+  voiceMenu.hidden = !open;
+  voiceBtn.setAttribute("aria-expanded", open);
+  if (open) {
+    openPanel(false);
+    focusOption(voiceMenu.querySelector('[aria-selected="true"]') || options_()[0]);
+  } else {
+    sampleAudio?.pause();
+    if (refocus) input.focus();
+  }
+}
+
+voiceBtn.addEventListener("click", (e) => { e.stopPropagation(); openVoiceMenu(voiceMenu.hidden); });
+voiceMenu.addEventListener("click", (e) => {
+  e.stopPropagation();
+  const opt = e.target.closest(".voice-opt");
+  if (!opt) return;
+  if (e.target.closest(".sample")) playSample(opt.dataset.voice, e.target.closest(".sample"));
+  else chooseVoice(opt.dataset.voice);
+});
+voiceMenu.addEventListener("mouseover", (e) => {
+  const opt = e.target.closest(".voice-opt");
+  if (opt) options_().forEach((o) => o.classList.toggle("active", o === opt));
+});
+voiceMenu.addEventListener("keydown", (e) => {
+  const opts = options_(), i = opts.indexOf(document.activeElement);
+  if (e.key === "ArrowDown") { e.preventDefault(); focusOption(opts[Math.min(i + 1, opts.length - 1)]); }
+  else if (e.key === "ArrowUp") { e.preventDefault(); focusOption(opts[Math.max(i - 1, 0)]); }
+  else if (e.key === "Home") { e.preventDefault(); focusOption(opts[0]); }
+  else if (e.key === "End") { e.preventDefault(); focusOption(opts[opts.length - 1]); }
+  else if (e.key === "Enter" && i >= 0) { e.preventDefault(); chooseVoice(opts[i].dataset.voice); }
+  else if (e.key === " " && i >= 0) { e.preventDefault(); playSample(opts[i].dataset.voice, opts[i].querySelector(".sample")); }
+  else if (e.key === "Escape" || e.key === "Tab") { e.preventDefault(); openVoiceMenu(false, false); voiceBtn.focus(); }
+});
+document.addEventListener("click", () => openVoiceMenu(false, false));
+
 async function loadVoices() {
-  try {
-    const { voices, default: def } = await (await fetch("/api/voices")).json();
-    voiceSel.innerHTML = voices.map((v) => `<option value="${v}">${voiceLabel(v)}</option>`).join("");
-    voiceSel.value = voices.includes(localStorage.voice) ? localStorage.voice : def;
-  } catch { voiceSel.innerHTML = `<option value="af_heart">${voiceLabel("af_heart")}</option>`; }
+  let voices = ["af_heart"], def = "af_heart";
+  try { ({ voices, default: def } = await (await fetch("/api/voices")).json()); } catch { /* keep default */ }
+  if (!voices.includes(voice)) voice = def;
+  buildVoiceMenu(voices);
 }
 
 async function loadOptions() {

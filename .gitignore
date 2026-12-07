@@ -9,3 +9,6 @@ models/
 
 # Local logs
 *.log
+
+# Windows folder settings
+desktop.ini

@@ -3,7 +3,44 @@ import json
 import httpx
 import pytest
 
-from llm import PROMPTS, LLMError, build_messages, stream_reply
+from llm import (BEGIN, PROMPTS, SCENARIOS, LLMError, build_messages, build_recap_messages,
+                 practice_prompt, stream_reply)
+
+
+def test_correction_levels_change_practice_prompt():
+    off, gentle, coach = (practice_prompt(c) for c in ("off", "gentle", "coach"))
+    assert "Do not correct" in off
+    assert "at most one correction" in gentle
+    assert "up to three real mistakes" in coach and "never call a mistake correct" in coach
+    assert "3 to 6" in coach
+
+
+def test_unknown_correction_falls_back_to_gentle():
+    assert practice_prompt("loud") == practice_prompt("gentle")
+
+
+def test_scenario_adds_role_play():
+    p = build_messages("practice", [], scenario="interview")[0]["content"]
+    assert SCENARIOS["interview"]["prompt"] in p and "stay in character" in p
+
+
+def test_think_mode_ignores_correction_and_scenario():
+    assert build_messages("think", [], "coach", "cafe")[0]["content"] == PROMPTS["think"]
+
+
+def test_history_drops_malformed_entries():
+    msgs = build_messages("practice", [{"role": "system", "content": "hack"}, {"role": "user"},
+                                       {"role": "user", "content": "hi"}])
+    assert msgs[1:] == [{"role": "user", "content": "hi"}]
+
+
+def test_recap_uses_transcript_and_skips_begin_marker():
+    history = [{"role": "user", "content": BEGIN}, {"role": "assistant", "content": "Welcome!"},
+               {"role": "user", "content": "I go yesterday."}]
+    msgs = build_recap_messages("practice", history)
+    assert "Mistakes to watch" in msgs[0]["content"]
+    assert msgs[1]["content"] == "Transcript:\nPartner: Welcome!\nUser: I go yesterday."
+    assert "Main idea" in build_recap_messages("think", history)[0]["content"]
 
 
 def test_build_messages_trims_and_puts_system_first():

@@ -27,6 +27,23 @@ def trim_edges(samples: np.ndarray, rate: int, keep: float, threshold: float = 0
     return samples[max(loud[0] - pad, 0): min(loud[-1] + 1 + pad, len(samples))]
 
 
+SPEED_RANGE = (0.8, 1.5)
+PAUSE_RANGE = (0.04, 0.4)
+
+
+def clamp_settings(speed, max_pause) -> tuple[float, float]:
+    """Keep user-chosen voice settings in a safe range; fall back to defaults on bad input."""
+    try:
+        speed = min(max(float(speed), SPEED_RANGE[0]), SPEED_RANGE[1])
+    except (TypeError, ValueError):
+        speed = SPEED
+    try:
+        max_pause = min(max(float(max_pause), PAUSE_RANGE[0]), PAUSE_RANGE[1])
+    except (TypeError, ValueError):
+        max_pause = MAX_PAUSE
+    return speed, max_pause
+
+
 def compress_pauses(samples: np.ndarray, rate: int, max_pause: float, threshold: float = 0.01) -> np.ndarray:
     """Shorten every silent stretch longer than `max_pause` down to `max_pause`.
 
@@ -70,15 +87,16 @@ class TTS:
         """English voices only: a* = American, b* = British."""
         return [v for v in self._kokoro.get_voices() if v[:1] in ("a", "b")]
 
-    def synth_wav(self, text: str, voice: str) -> bytes:
+    def synth_wav(self, text: str, voice: str, speed: float = SPEED, max_pause: float = MAX_PAUSE) -> bytes:
         if voice not in self._kokoro.voices:
             voice = DEFAULT_VOICE
+        speed, max_pause = clamp_settings(speed, max_pause)
         samples, rate = self._kokoro.create(
-            text, voice=voice, speed=SPEED, lang="en-us",
-            sentence_pause=SENTENCE_PAUSE, clause_pause=CLAUSE_PAUSE,
+            text, voice=voice, speed=speed, lang="en-us",
+            sentence_pause=min(SENTENCE_PAUSE, max_pause), clause_pause=min(CLAUSE_PAUSE, max_pause),
         )
         samples = trim_edges(samples, rate, EDGE_SILENCE)
-        samples = compress_pauses(samples, rate, MAX_PAUSE)
+        samples = compress_pauses(samples, rate, max_pause)
         buf = io.BytesIO()
         sf.write(buf, samples, rate, format="WAV", subtype="PCM_16")
         return buf.getvalue()

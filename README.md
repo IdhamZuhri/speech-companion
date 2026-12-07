@@ -15,6 +15,13 @@ Double-click `start.bat`. On first run it sets up Python packages and downloads 
 
 **Stop** cuts the voice off. **🔊** replays a reply. **New** clears the conversation.
 
+### Extras
+- **Role-play** (Speaking practice): pick *Job interview*, *Ordering at a café*, *Hotel check-in*, *Small talk at work* or *IELTS speaking test* on the start screen. The companion speaks first, in character.
+- **Settings** (sliders icon): voice speed, pause between phrases, and correction strength. *Off* means no corrections, *Gentle* means at most one per reply, and *Coach* means up to three, each with a reason. Settings are remembered in your browser.
+- **Session recap** (sparkle icon): a short summary of the session. In practice mode it covers what went well, mistakes to watch, useful phrases and next time. In think mode it covers the main idea, assumptions, open questions and the next step.
+
+**Tip:** turn off OpenWhispr's AI cleanup while practising, so the companion hears your real mistakes.
+
 ## Requirements
 
 - Ollama with `qwen3.5:4b` (`ollama pull qwen3.5:4b`).

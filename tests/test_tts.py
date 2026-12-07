@@ -1,6 +1,16 @@
 import numpy as np
 
-from tts import compress_pauses, trim_edges
+from tts import MAX_PAUSE, SPEED, clamp_settings, compress_pauses, trim_edges
+
+
+def test_clamp_settings_limits_range():
+    assert clamp_settings(5, 9) == (1.5, 0.4)
+    assert clamp_settings(0.1, 0) == (0.8, 0.04)
+    assert clamp_settings(1.2, 0.1) == (1.2, 0.1)
+
+
+def test_clamp_settings_bad_input_uses_defaults():
+    assert clamp_settings("fast", None) == (SPEED, MAX_PAUSE)
 
 
 def test_compress_pauses_caps_long_silence():

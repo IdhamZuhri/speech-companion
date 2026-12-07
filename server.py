@@ -11,9 +11,9 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from llm import LLMError, build_messages, stream_reply
+from llm import BEGIN, SCENARIOS, LLMError, build_messages, build_recap_messages, stream_reply
 from text import SentenceSplitter, clean_for_speech
-from tts import DEFAULT_VOICE, TTS
+from tts import DEFAULT_VOICE, MAX_PAUSE, PAUSE_RANGE, SPEED, SPEED_RANGE, TTS, clamp_settings
 
 ROOT = Path(__file__).resolve().parent
 log = logging.getLogger("companion")
@@ -65,6 +65,17 @@ async def voices():
     return {"voices": state["tts"].voices(), "default": DEFAULT_VOICE}
 
 
+@app.get("/api/options")
+async def options():
+    """Scenario list and voice-setting ranges for the settings UI."""
+    return {
+        "scenarios": [{"id": k, "name": v["name"]} for k, v in SCENARIOS.items()],
+        "begin": BEGIN,
+        "speed": {"default": SPEED, "min": SPEED_RANGE[0], "max": SPEED_RANGE[1]},
+        "pause": {"default": MAX_PAUSE, "min": PAUSE_RANGE[0], "max": PAUSE_RANGE[1]},
+    }
+
+
 class Connection:
     """One browser tab. Runs at most one reply ("turn") at a time."""
 
@@ -82,7 +93,7 @@ class Connection:
             self.task.cancel()
         self.task = None
 
-    async def run_turn(self, turn: int, mode: str, voice: str, history: list[dict]) -> None:
+    async def run_turn(self, turn: int, messages: list[dict], voice: str, speed: float, pause: float) -> None:
         tts: TTS = state["tts"]
         sentences: asyncio.Queue[str | None] = asyncio.Queue()
 
@@ -94,7 +105,7 @@ class Connection:
                     continue
                 try:
                     started = time.perf_counter()
-                    wav = await asyncio.to_thread(tts.synth_wav, spoken, voice)
+                    wav = await asyncio.to_thread(tts.synth_wav, spoken, voice, speed, pause)
                     took = time.perf_counter() - started
                 except Exception:  # one bad sentence must not kill the reply
                     log.exception("TTS failed for %r", spoken)
@@ -110,7 +121,7 @@ class Connection:
         speaker_task = asyncio.create_task(speaker())
         splitter = SentenceSplitter()
         try:
-            async for token in stream_reply(build_messages(mode, history)):
+            async for token in stream_reply(messages):
                 await self.send({"type": "token", "turn": turn, "text": token})
                 for s in splitter.feed(token):
                     sentences.put_nowait(s)
@@ -134,11 +145,19 @@ async def ws_endpoint(ws: WebSocket):
     try:
         while True:
             msg = await ws.receive_json()
-            if msg.get("type") == "chat":
+            if msg.get("type") in ("chat", "recap"):
+                mode, history = msg.get("mode", "practice"), msg.get("history") or []
+                if msg["type"] == "recap":
+                    messages = build_recap_messages(mode, history)
+                else:
+                    correction, scenario = msg.get("correction"), msg.get("scenario")
+                    messages = build_messages(mode, history,
+                                              correction if isinstance(correction, str) else "gentle",
+                                              scenario if isinstance(scenario, str) else None)
+                speed, pause = clamp_settings(msg.get("speed", SPEED), msg.get("pause", MAX_PAUSE))
                 conn.cancel()
                 conn.task = asyncio.create_task(conn.run_turn(
-                    int(msg.get("turn", 0)), msg.get("mode", "practice"),
-                    msg.get("voice", DEFAULT_VOICE), msg.get("history", []),
+                    int(msg.get("turn", 0)), messages, msg.get("voice", DEFAULT_VOICE), speed, pause,
                 ))
             elif msg.get("type") == "stop":
                 conn.cancel()

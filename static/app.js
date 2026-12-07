@@ -1,4 +1,4 @@
-﻿// Speech Companion front end: conversation UI, auto-send for dictation, gapless voice playback, live companion visual.
+// Speech Companion front end: conversation UI, auto-send for dictation, gapless voice playback, live companion visual.
 const $ = (s) => document.querySelector(s);
 const chat = $("#chat"), input = $("#input"), voiceSel = $("#voice"), statusText = $("#status-text");
 
@@ -11,7 +11,7 @@ const BURST_CHARS = 15, BURST_WINDOW_MS = 100;  // keystroke-typed dictation det
 const COPY = {
   practice: {
     title: "Let's <em>talk</em>.",
-    blurb: "Say anything at all. You'll get a gentle correction when it helps, and a question to keep you speaking.",
+    blurb: "Say anything at all, or pick a role-play below. You'll get corrections when they help, and a question to keep you speaking.",
     chips: ["Tell me about your weekend", "Describe your dream job", "What did you eat today?"],
   },
   think: {
@@ -23,9 +23,24 @@ const COPY = {
 
 let history = [];          // [{role, content}] sent to the server
 let mode = "practice";
+let scenario = null;       // role-play id in practice mode, or null for free talk
 let turn = 0;              // id of the current reply; older replies are ignored
-let current = null;        // {turn, el, body, text, clips: [base64], done, btn}
+let current = null;        // {turn, el, body, text, clips: [base64], done, btn, recap}
 let ws;
+
+// Server-provided options (scenarios, slider ranges); filled by loadOptions().
+let options = { scenarios: [], begin: "", speed: { default: 1.15, min: 0.8, max: 1.5 },
+                pause: { default: 0.12, min: 0.04, max: 0.4 } };
+
+// Voice and correction settings, remembered in this browser.
+const settings = Object.assign({ speed: null, pause: null, correction: "gentle" },
+                               JSON.parse(localStorage.settings || "{}"));
+const saveSettings = () => { localStorage.settings = JSON.stringify(settings); };
+const CORRECTION_HELP = {
+  off: "No corrections, just conversation.",
+  gentle: "At most one kind correction per reply.",
+  coach: "Up to three corrections, each with a short reason.",
+};
 
 // ---------- state & status ----------
 function setState(state, text) {
@@ -34,7 +49,7 @@ function setState(state, text) {
   presence?.setState(state);
 }
 function idleStatus() {
-  if (ws?.readyState !== WebSocket.OPEN) return setState("error", "Reconnecting to the companionâ€¦");
+  if (ws?.readyState !== WebSocket.OPEN) return setState("error", "Reconnecting to the companion…");
   if (player.playing) return setState("speaking", "Speaking");
   if (current && !current.done) return setState("thinking", "Thinking");
   setState("ready", "Listening for you");
@@ -114,8 +129,13 @@ function replay(clips) {
 // ---------- rendering ----------
 const escapeHtml = (s) => s.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
 // Highlight quoted phrases (the suggested corrections) in gold.
-function renderRich(el, text) {
-  el.innerHTML = escapeHtml(text).replace(/(["â€œ])([^"â€\n]{2,}?)(["â€])/g, '<span class="q">$1$2$3</span>');
+// In a recap, the "Label:" at the start of each line becomes a small gold heading.
+const RECAP_LABELS = /^(What went well|Mistakes to watch|Useful phrases|Next time|Main idea|Assumptions questioned|Open questions|Next step):\s*/gm;
+function renderRich(el, text, recap = false) {
+  // Highlight quotes first, while the text has no markup of its own to confuse the pattern.
+  let html = escapeHtml(text).replace(/(["“])([^"”\n]{2,}?)(["”])/g, '<span class="q">$1$2$3</span>');
+  if (recap) html = html.replace(/\n{2,}/g, "\n").replace(RECAP_LABELS, '<span class="lbl">$1</span>');
+  el.innerHTML = html;
 }
 
 function scrollDown() { chat.scrollTop = chat.scrollHeight; }
@@ -130,12 +150,14 @@ function addUser(text) {
   scrollDown();
 }
 
-function addAssistant() {
+function addAssistant(label = "Companion") {
+  $(".empty")?.remove();
+  document.body.classList.add("has-chat");
   const el = document.createElement("article");
   el.className = "msg assistant pending";
   el.innerHTML = `
     <div class="msg-head">
-      <span class="msg-label">Companion</span>
+      <span class="msg-label">${label}</span>
       <button class="replay" hidden aria-label="Replay this reply" title="Replay">
         <svg class="ico" aria-hidden="true"><use href="#i-play"/></svg>
       </button>
@@ -149,39 +171,82 @@ function addAssistant() {
 function showEmpty() {
   document.body.classList.remove("has-chat");
   const c = COPY[mode];
+  const roles = mode === "practice" && options.scenarios.length ? `
+      <p class="chips-label">Or role-play</p>
+      <div class="chips">${options.scenarios.map((s) => `
+        <button class="chip role" data-scenario="${s.id}">
+          <svg class="ico" aria-hidden="true"><use href="#i-mask"/></svg>${escapeHtml(s.name)}
+        </button>`).join("")}</div>` : "";
   chat.innerHTML = `
     <div class="empty">
       <h2>${c.title}</h2>
       <p>${c.blurb}</p>
       <div class="chips">${c.chips.map((t) => `<button class="chip">${t}</button>`).join("")}</div>
+      ${roles}
     </div>`;
-  chat.querySelectorAll(".chip").forEach((b) => b.addEventListener("click", () => send(b.textContent)));
+  chat.querySelectorAll(".chip:not(.role)").forEach((b) => b.addEventListener("click", () => send(b.textContent)));
+  chat.querySelectorAll(".chip.role").forEach((b) => b.addEventListener("click", () => startScenario(b.dataset.scenario)));
+}
+
+const userTurns = () => history.filter((m) => m.role === "user" && m.content !== options.begin).length;
+function updateRecapButton() { $("#recap").disabled = userTurns() === 0; }
+
+function showScenario() {
+  const s = options.scenarios.find((x) => x.id === scenario);
+  $("#scenario-pill").hidden = !s;
+  $("#scenario-name").textContent = s ? s.name : "";
 }
 
 // Keep whatever the assistant already said when a reply is cut short.
 function finishCurrent() {
-  if (current && !current.done && current.text.trim()) history.push({ role: "assistant", content: current.text });
+  if (current && !current.done && !current.recap && current.text.trim()) {
+    history.push({ role: "assistant", content: current.text });
+  }
   if (current) { current.done = true; current.el.classList.remove("pending"); }
+}
+
+// Start a reply from the companion: "chat" continues the conversation, "recap" summarizes it.
+function request(kind) {
+  if (ws?.readyState !== WebSocket.OPEN) { setState("error", "Not connected to the companion yet."); return false; }
+  finishCurrent();
+  turn++;
+  player.ensure();
+  player.reset(turn);
+  const recap = kind === "recap";
+  const { el, body, btn } = addAssistant(recap ? "Session recap" : "Companion");
+  if (recap) el.classList.add("recap");
+  current = { turn, el, body, text: "", clips: [], done: false, btn, recap };
+  btn.onclick = ((clips) => () => { replay(clips); input.focus(); })(current.clips);
+  ws.send(JSON.stringify({
+    type: kind, turn, mode, history, voice: voiceSel.value,
+    speed: settings.speed ?? options.speed.default, pause: settings.pause ?? options.pause.default,
+    correction: settings.correction, scenario: mode === "practice" ? scenario : null,
+  }));
+  idleStatus();
+  return true;
 }
 
 function send(text) {
   text = text.trim();
   if (!text) return;
   if (ws?.readyState !== WebSocket.OPEN) return setState("error", "Not connected to the companion yet.");
-  finishCurrent();
-  turn++;
-  player.ensure();
-  player.reset(turn);
   addUser(text);
   history.push({ role: "user", content: text });
-  const { el, body, btn } = addAssistant();
-  current = { turn, el, body, text: "", clips: [], done: false, btn };
-  btn.onclick = ((clips) => () => { replay(clips); input.focus(); })(current.clips);
-  ws.send(JSON.stringify({ type: "chat", turn, mode, voice: voiceSel.value, history }));
+  request("chat");
+  updateRecapButton();
   input.value = "";
   autosize();
   input.focus();
-  idleStatus();
+}
+
+// Begin a role-play: the companion speaks first, in character.
+function startScenario(id) {
+  if (ws?.readyState !== WebSocket.OPEN) return setState("error", "Not connected to the companion yet.");
+  scenario = id;
+  history = [{ role: "user", content: options.begin }];  // hidden "please begin" turn
+  showScenario();
+  request("chat");
+  input.focus();
 }
 
 // ---------- server connection ----------
@@ -194,14 +259,14 @@ function connect() {
     if (!current || msg.turn !== current.turn) return;   // stale reply
     if (msg.type === "token") {
       current.text += msg.text;
-      renderRich(current.body, current.text);
+      renderRich(current.body, current.text, current.recap);
       scrollDown();
     } else if (msg.type === "audio") {
       current.clips.push(msg.wav);
       current.btn.hidden = false;
       player.add(msg.turn, msg.seq, msg.wav);
     } else if (msg.type === "done") {
-      history.push({ role: "assistant", content: current.text });
+      if (!current.recap) history.push({ role: "assistant", content: current.text });  // recaps stay out of the conversation
       current.done = true;
       current.el.classList.remove("pending");
       idleStatus();
@@ -257,8 +322,46 @@ document.querySelectorAll(".modes button").forEach((b) => b.addEventListener("cl
   mode = b.dataset.mode;
   document.body.dataset.mode = mode;
   document.querySelectorAll(".modes button").forEach((x) => x.setAttribute("aria-checked", x === b));
+  if (mode !== "practice") { scenario = null; showScenario(); }  // role-play belongs to practice mode
   if (!history.length) showEmpty();
   input.focus();
+}));
+
+$("#recap").addEventListener("click", () => {
+  if (userTurns() > 0) request("recap");
+  input.focus();
+});
+
+// ---------- settings panel ----------
+const panel = $("#settings"), settingsBtn = $("#settings-btn");
+function openPanel(open) {
+  panel.hidden = !open;
+  settingsBtn.setAttribute("aria-expanded", open);
+  if (!open) input.focus();
+}
+settingsBtn.addEventListener("click", (e) => { e.stopPropagation(); openPanel(panel.hidden); });
+document.addEventListener("click", (e) => { if (!panel.hidden && !panel.contains(e.target)) openPanel(false); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !panel.hidden) openPanel(false); });
+
+function bindSlider(id, key, format) {
+  const el = $("#" + id), out = $("#" + id + "-out"), range = options[key];
+  el.min = range.min; el.max = range.max;
+  el.value = settings[key] ?? range.default;
+  const paint = () => {
+    out.textContent = format(+el.value);
+    el.style.setProperty("--fill", ((el.value - range.min) / (range.max - range.min)) * 100 + "%");
+  };
+  el.oninput = () => { settings[key] = +el.value; saveSettings(); paint(); };
+  paint();
+}
+
+function paintCorrection() {
+  document.querySelectorAll("#correction button").forEach((b) =>
+    b.setAttribute("aria-checked", b.dataset.v === settings.correction));
+  $("#correction-help").textContent = CORRECTION_HELP[settings.correction];
+}
+document.querySelectorAll("#correction button").forEach((b) => b.addEventListener("click", () => {
+  settings.correction = b.dataset.v; saveSettings(); paintCorrection();
 }));
 
 $("#stop").addEventListener("click", () => {
@@ -270,8 +373,10 @@ $("#stop").addEventListener("click", () => {
 
 $("#new").addEventListener("click", () => {
   ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "stop" }));
-  current = null; history = [];
+  current = null; history = []; scenario = null;
   stopSpeaking();
+  showScenario();
+  updateRecapButton();
   showEmpty();
   input.focus();
 });
@@ -287,12 +392,12 @@ $("#start-btn").addEventListener("click", () => {
 window.addEventListener("focus", () => input.focus());
 voiceSel.addEventListener("change", () => { localStorage.voice = voiceSel.value; input.focus(); });
 
-// "af_heart" -> "Heart Â· American female"
+// "af_heart" -> "Heart · American female"
 function voiceLabel(v) {
   const accent = { a: "American", b: "British" }[v[0]] || "";
   const gender = { f: "female", m: "male" }[v[1]] || "";
   const name = v.slice(3).replace(/^\w/, (c) => c.toUpperCase());
-  return `${name} Â· ${accent} ${gender}`.trim();
+  return `${name} · ${accent} ${gender}`.trim();
 }
 
 async function loadVoices() {
@@ -303,7 +408,17 @@ async function loadVoices() {
   } catch { voiceSel.innerHTML = `<option value="af_heart">${voiceLabel("af_heart")}</option>`; }
 }
 
-if (innerWidth < 600) input.placeholder = "Speak or typeâ€¦";
+async function loadOptions() {
+  try { options = await (await fetch("/api/options")).json(); } catch { /* keep built-in defaults */ }
+  if (!CORRECTION_HELP[settings.correction]) settings.correction = "gentle";
+  bindSlider("speed", "speed", (v) => v.toFixed(2) + "×");
+  bindSlider("pause", "pause", (v) => v.toFixed(2) + " s");
+  paintCorrection();
+  if (!history.length) showEmpty();  // re-render so the role-play buttons appear
+}
+
+if (innerWidth < 600) input.placeholder = "Speak or type…";
 showEmpty();
 loadVoices();
+loadOptions();
 connect();

@@ -41,7 +41,8 @@ _MIGRATION_1 = """
             importance INTEGER NOT NULL DEFAULT 3, created_at TEXT NOT NULL, last_used_at TEXT,
             use_count INTEGER NOT NULL DEFAULT 0, session_id INTEGER, embedding BLOB,
             archived INTEGER NOT NULL DEFAULT 0);
-        CREATE VIRTUAL TABLE notes_fts USING fts5(text, content='notes', content_rowid='id');
+        CREATE VIRTUAL TABLE notes_fts USING fts5(text, content='notes', content_rowid='id',
+            tokenize='porter unicode61');
         CREATE TRIGGER notes_ai AFTER INSERT ON notes BEGIN
             INSERT INTO notes_fts(rowid, text) VALUES (new.id, new.text); END;
         CREATE TRIGGER notes_ad AFTER DELETE ON notes BEGIN

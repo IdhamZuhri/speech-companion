@@ -2,8 +2,11 @@
 import asyncio
 import base64
 import logging
+import os
 import sys
 import time
+import uuid
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -11,7 +14,12 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from llm import BEGIN, SCENARIOS, LLMError, build_messages, build_recap_messages, stream_reply
+from llm import (BEGIN, CHECK_IN, SCENARIOS, LLMError, build_messages, build_recap_messages, complete_json,
+                 embed, stream_reply)
+from mentor.api import get_service, router as mentor_router
+from mentor.search import VectorIndex
+from mentor.service import MentorService
+from mentor.store import Store
 from text import SentenceSplitter, clean_for_speech
 from tts import DEFAULT_VOICE, MAX_PAUSE, PAUSE_RANGE, SPEED, SPEED_RANGE, TTS, clamp_settings
 
@@ -48,11 +56,22 @@ async def lifespan(app: FastAPI):
     log.info("Loading Kokoro voice model...")
     state["tts"] = await asyncio.to_thread(TTS, ROOT / "models")
     log.info("Voice ready.")
+    # The Mentor companion's memory. Only the Mentor mode uses it.
+    store = Store(os.environ.get("MENTOR_DB") or ROOT / "data" / "mentor.db")
+    index = VectorIndex()
+    index.load(store)
+    mentor = MentorService(store, index, complete_json, embed)
+    state["mentor"] = mentor
+    app.dependency_overrides[get_service] = lambda: mentor
+    await mentor.start()
     yield
+    await mentor.stop()
+    store.close()
 
 
 app = FastAPI(lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
+app.include_router(mentor_router)
 
 
 @app.get("/")
@@ -87,6 +106,7 @@ async def options():
     return {
         "scenarios": [{"id": k, "name": v["name"], "desc": v["desc"]} for k, v in SCENARIOS.items()],
         "begin": BEGIN,
+        "check_in": CHECK_IN,
         "speed": {"default": SPEED, "min": SPEED_RANGE[0], "max": SPEED_RANGE[1]},
         "pause": {"default": MAX_PAUSE, "min": PAUSE_RANGE[0], "max": PAUSE_RANGE[1]},
     }
@@ -97,6 +117,7 @@ class Connection:
 
     def __init__(self, ws: WebSocket):
         self.ws = ws
+        self.id = uuid.uuid4().hex  # identifies this tab's mentor session
         self.task: asyncio.Task | None = None
         self.lock = asyncio.Lock()
 
@@ -109,7 +130,23 @@ class Connection:
             self.task.cancel()
         self.task = None
 
-    async def run_turn(self, turn: int, messages: list[dict], voice: str, speed: float, pause: float) -> None:
+    async def run_turn(self, turn: int, messages: list[dict], voice: str, speed: float, pause: float,
+                       on_reply: Callable[[str], None] | None = None) -> None:
+        """Stream one reply. on_reply gets the reply text (or what was said before a cancel)."""
+        mentor: MentorService | None = state.get("mentor")
+        if mentor:
+            mentor.reply_started()  # the mentor's background learning waits while any reply runs
+        said: list[str] = []
+        try:
+            await self._run_turn(turn, messages, voice, speed, pause, said)
+        finally:
+            if on_reply:
+                on_reply("".join(said))
+            if mentor:
+                mentor.reply_finished()
+
+    async def _run_turn(self, turn: int, messages: list[dict], voice: str, speed: float, pause: float,
+                        said: list[str]) -> None:
         tts: TTS = state["tts"]
         sentences: asyncio.Queue[str | None] = asyncio.Queue()
 
@@ -138,6 +175,7 @@ class Connection:
         splitter = SentenceSplitter()
         try:
             async for token in stream_reply(messages):
+                said.append(token)
                 await self.send({"type": "token", "turn": turn, "text": token})
                 for s in splitter.feed(token):
                     sentences.put_nowait(s)
@@ -163,8 +201,13 @@ async def ws_endpoint(ws: WebSocket):
             msg = await ws.receive_json()
             if msg.get("type") in ("chat", "recap"):
                 mode, history = msg.get("mode", "practice"), msg.get("history") or []
+                on_reply = None
                 if msg["type"] == "recap":
                     messages = build_recap_messages(mode, history)
+                elif mode == "mentor":
+                    mentor: MentorService = state["mentor"]
+                    messages = await mentor.prepare_turn(conn.id, history)
+                    on_reply = lambda text, cid=conn.id: mentor.record_reply(cid, text)
                 else:
                     correction, scenario = msg.get("correction"), msg.get("scenario")
                     messages = build_messages(mode, history,
@@ -173,9 +216,13 @@ async def ws_endpoint(ws: WebSocket):
                 speed, pause = clamp_settings(msg.get("speed", SPEED), msg.get("pause", MAX_PAUSE))
                 conn.cancel()
                 conn.task = asyncio.create_task(conn.run_turn(
-                    int(msg.get("turn", 0)), messages, msg.get("voice", DEFAULT_VOICE), speed, pause,
+                    int(msg.get("turn", 0)), messages, msg.get("voice", DEFAULT_VOICE), speed, pause, on_reply,
                 ))
             elif msg.get("type") == "stop":
                 conn.cancel()
+            elif msg.get("type") == "end_session":
+                state["mentor"].end(conn.id)
     except WebSocketDisconnect:
         conn.cancel()
+        if "mentor" in state:
+            state["mentor"].end(conn.id)

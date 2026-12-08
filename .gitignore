@@ -12,3 +12,6 @@ models/
 
 # Windows folder settings
 desktop.ini
+
+# Mentor memory (personal data, stays on this PC)
+data/

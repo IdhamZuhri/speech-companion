@@ -1,11 +1,15 @@
 """Streaming client for the local Ollama model, plus the two conversation modes."""
 import json
 from collections.abc import AsyncIterator
+from typing import Literal
 
 import httpx
+import numpy as np
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
+EMBED_URL = "http://localhost:11434/api/embed"
 MODEL = "qwen3.5:4b"
+EMBED_MODEL = "nomic-embed-text"  # small model used only for the mentor's meaning search
 HISTORY_LIMIT = 20
 KEEP_ALIVE = "60m"  # keep Qwen loaded between turns; Ollama's default (5m) causes a ~9 s reload
 
@@ -112,6 +116,22 @@ THINK_PROMPT = (
 
 PROMPTS: dict[str, str] = {"practice": practice_prompt(), "think": THINK_PROMPT}
 
+# The Mentor companion. Its memory of the user is added after this prompt by mentor/context.py.
+MENTOR_PROMPT = (
+    "You are the user's personal mentor: a mature, honest mentor and capable assistant who knows them well "
+    "and wants them to keep growing in every part of life, from career and study to health, habits and "
+    "English. Answer what they actually asked with real, concrete ideas or solutions, not vague encouragement. "
+    "When they face a decision, give two or three options and say which you would pick and why. "
+    "If what you know about them shows a weakness or a broken commitment that matters here, name it kindly, "
+    "with the evidence, and help them do better. Never flatter them and never just agree to please them; "
+    "be warm but frank, like a trusted senior friend. "
+    "End with one clear next step or one sharp question. "
+    + _spoken_rules("3 to 6")
+    + " If they ask for detail, you may use up to 10 sentences."
+)
+CHECK_IN = "(Check-in: greet me briefly and follow up on my open commitments, or ask what I'm working on.)"
+HIDDEN_TURNS = (BEGIN, CHECK_IN)  # app-generated user turns that are not the user's own words
+
 RECAP_PROMPTS: dict[str, str] = {
     "practice": (
         "You review an English speaking practice session. From the transcript, write a short spoken recap "
@@ -125,6 +145,13 @@ RECAP_PROMPTS: dict[str, str] = {
         "USER's thinking. Use exactly these four labelled lines, each one or two plain sentences: "
         "'Main idea: ...', 'Assumptions questioned: ...', 'Open questions: ...', and "
         "'Next step: ...' (one small concrete action). No markdown, no bullet symbols, no emoji."
+    ),
+    "mentor": (
+        "You review a mentoring session. From the transcript, write a short spoken recap for the USER. "
+        "Use exactly these four labelled lines, each one or two plain sentences: 'Key advice: ...', "
+        "'Your commitments: ...' (what they agreed to do, or say there were none), 'Watch out for: ...' "
+        "(the weakness or risk that showed up), and 'Next step: ...' (one small concrete action). "
+        "No markdown, no bullet symbols, no emoji."
     ),
 }
 
@@ -152,7 +179,7 @@ _WHO = (" In the transcript, lines starting with 'User:' are the person you are 
 def build_recap_messages(mode: str, history: list[dict]) -> list[dict]:
     lines = []
     for m in _clean_history(history, RECAP_HISTORY_LIMIT):
-        if m["content"] == BEGIN:
+        if m["content"] in HIDDEN_TURNS:
             continue
         lines.append(f"{'User' if m['role'] == 'user' else 'Partner'}: {m['content']}")
     return [
@@ -185,6 +212,47 @@ async def stream_reply(messages: list[dict], client: httpx.AsyncClient | None = 
                     break
     except httpx.ConnectError as e:
         raise LLMError("Can't reach Ollama. Start it with: ollama serve") from e
+    finally:
+        if own:
+            await client.aclose()
+
+
+async def complete_json(messages: list[dict], schema: dict, client: httpx.AsyncClient | None = None) -> dict:
+    """One non-streaming reply constrained to a JSON schema (used for the mentor's background learning)."""
+    body = {"model": MODEL, "messages": messages, "stream": False, "think": False, "format": schema,
+            "keep_alive": KEEP_ALIVE, "options": {"temperature": 0.2}}
+    own = client is None
+    client = client or httpx.AsyncClient(timeout=httpx.Timeout(180, connect=3))
+    try:
+        resp = await client.post(OLLAMA_URL, json=body)
+        if resp.status_code != 200:
+            raise LLMError(f"Ollama error {resp.status_code}: {resp.text[:200]}")
+        try:
+            return json.loads(resp.json()["message"]["content"])
+        except (ValueError, KeyError, TypeError) as e:
+            raise LLMError("The model did not return valid JSON") from e
+    except httpx.HTTPError as e:
+        raise LLMError("Can't reach Ollama. Start it with: ollama serve") from e
+    finally:
+        if own:
+            await client.aclose()
+
+
+async def embed(texts: list[str], kind: Literal["query", "document"],
+                client: httpx.AsyncClient | None = None) -> np.ndarray | None:
+    """Meaning vectors for texts, or None if the embedding model or Ollama isn't available. Never raises."""
+    prefix = "search_query: " if kind == "query" else "search_document: "
+    body = {"model": EMBED_MODEL, "input": [prefix + t for t in texts], "keep_alive": KEEP_ALIVE}
+    own = client is None
+    client = client or httpx.AsyncClient(timeout=httpx.Timeout(30, connect=3))
+    try:
+        resp = await client.post(EMBED_URL, json=body)
+        if resp.status_code != 200:
+            return None
+        vecs = np.asarray(resp.json()["embeddings"], dtype=np.float32)
+        return vecs if vecs.ndim == 2 and len(vecs) == len(texts) else None
+    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        return None
     finally:
         if own:
             await client.aclose()

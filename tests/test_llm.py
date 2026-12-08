@@ -3,8 +3,10 @@ import json
 import httpx
 import pytest
 
-from llm import (BEGIN, PROMPTS, SCENARIOS, LLMError, build_messages, build_recap_messages,
-                 practice_prompt, stream_reply)
+import numpy as np
+
+from llm import (BEGIN, CHECK_IN, MENTOR_PROMPT, PROMPTS, SCENARIOS, LLMError, build_messages,
+                 build_recap_messages, complete_json, embed, practice_prompt, stream_reply)
 
 
 def test_correction_levels_change_practice_prompt():
@@ -96,3 +98,78 @@ async def test_stream_reply_model_missing():
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         with pytest.raises(LLMError, match="ollama pull qwen3.5:4b"):
             [t async for t in stream_reply([], client=client)]
+
+
+async def test_embed_prefixes_and_shapes():
+    seen = {}
+
+    def handler(request):
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"embeddings": [[1.0, 0.0]]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        vecs = await embed(["hi"], "query", client=client)
+    assert seen["body"]["input"] == ["search_query: hi"]
+    assert seen["body"]["model"] == "nomic-embed-text"
+    assert isinstance(vecs, np.ndarray) and vecs.shape == (1, 2) and vecs.dtype == np.float32
+
+
+async def test_embed_documents_use_document_prefix():
+    seen = {}
+
+    def handler(request):
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"embeddings": [[1.0], [2.0]]})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await embed(["a", "b"], "document", client=client)
+    assert seen["body"]["input"] == ["search_document: a", "search_document: b"]
+
+
+async def test_embed_returns_none_when_model_missing():
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(404))) as client:
+        assert await embed(["hi"], "query", client=client) is None
+
+
+async def test_embed_returns_none_when_ollama_down():
+    def handler(request):
+        raise httpx.ConnectError("refused", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        assert await embed(["hi"], "query", client=client) is None
+
+
+async def test_complete_json_sends_schema_and_parses():
+    schema = {"type": "object", "properties": {"a": {"type": "integer"}}}
+    seen = {}
+
+    def handler(request):
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"message": {"content": '{"a": 1}'}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        assert await complete_json([{"role": "user", "content": "x"}], schema, client=client) == {"a": 1}
+    body = seen["body"]
+    assert body["format"] == schema and body["stream"] is False and body["think"] is False
+
+
+async def test_complete_json_bad_json_raises_llmerror():
+    handler = lambda r: httpx.Response(200, json={"message": {"content": "not json"}})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(LLMError):
+            await complete_json([], {}, client=client)
+
+
+def test_mentor_prompt_rules():
+    for phrase in ("mature, honest mentor", "give two or three options and say which you would pick",
+                   "name it kindly, with the evidence", "Never flatter",
+                   "one clear next step or one sharp question", "3 to 6", "up to 10 sentences"):
+        assert phrase in MENTOR_PROMPT
+
+
+def test_mentor_recap_and_check_in_skipped():
+    history = [{"role": "user", "content": CHECK_IN}, {"role": "assistant", "content": "Welcome back."},
+               {"role": "user", "content": "I skipped the gym."}]
+    msgs = build_recap_messages("mentor", history)
+    assert "Key advice" in msgs[0]["content"] and "Watch out for" in msgs[0]["content"]
+    assert CHECK_IN not in msgs[1]["content"] and "User: I skipped the gym." in msgs[1]["content"]

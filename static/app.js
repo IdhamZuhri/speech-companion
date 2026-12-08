@@ -20,6 +20,11 @@ const COPY = {
     blurb: "Talk through an idea out loud. I'll reflect it back and ask the question that sharpens it.",
     chips: ["I'm deciding whether to switch careers", "I have an idea for a small business", "Help me plan my week"],
   },
+  mentor: {
+    title: "Your <em>mentor</em>.",
+    blurb: "Bring a goal, a problem or an idea. I remember what matters and keep you improving.",
+    chips: ["Help me plan my week", "I'm stuck on something", "Review my progress"],
+  },
 };
 
 let history = [];          // [{role, content}] sent to the server
@@ -128,10 +133,10 @@ function replay(clips) {
 }
 
 // ---------- rendering ----------
-const escapeHtml = (s) => s.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+const escapeHtml = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 // Highlight quoted phrases (the suggested corrections) in gold.
 // In a recap, the "Label:" at the start of each line becomes a small gold heading.
-const RECAP_LABELS = /^(What went well|Mistakes to watch|Useful phrases|Next time|Main idea|Assumptions questioned|Open questions|Next step):\s*/gm;
+const RECAP_LABELS = /^(What went well|Mistakes to watch|Useful phrases|Next time|Main idea|Assumptions questioned|Open questions|Next step|Key advice|Your commitments|Watch out for):\s*/gm;
 function renderRich(el, text, recap = false) {
   // Highlight quotes first, while the text has no markup of its own to confuse the pattern.
   let html = escapeHtml(text).replace(/(["“])([^"”\n]{2,}?)(["”])/g, '<span class="q">$1$2$3</span>');
@@ -185,12 +190,34 @@ function showEmpty() {
       <p>${c.blurb}</p>
       <div class="chips">${c.chips.map((t) => `<button class="chip">${t}</button>`).join("")}</div>
       ${roles}
+      ${mode === "mentor" ? `
+      <div class="checkin">
+        <div class="checkin-head"><span>Open commitments</span>
+          <button class="btn-gold" id="checkin">Check in</button></div>
+        <ul class="commit-list" id="checkin-list"><li class="none">Loading…</li></ul>
+      </div>` : ""}
     </div>`;
   chat.querySelectorAll(".chip").forEach((b) => b.addEventListener("click", () => send(b.textContent)));
   chat.querySelectorAll(".role").forEach((b) => b.addEventListener("click", () => startScenario(b.dataset.scenario)));
+  if (mode === "mentor") {
+    $("#checkin").addEventListener("click", checkIn);
+    loadCheckinList();
+  }
 }
 
-const userTurns = () => history.filter((m) => m.role === "user" && m.content !== options.begin).length;
+async function loadCheckinList() {
+  const list = $("#checkin-list");
+  if (!list) return;
+  let items = [];
+  try { items = await api("/commitments?status=open"); } catch { /* show the empty line */ }
+  if (!$("#checkin-list")) return;  // the user already moved on
+  list.innerHTML = items.length
+    ? items.slice(0, 3).map((c) => `<li><span>${escapeHtml(c.text)}${c.due ? ` <span class="due">· due ${escapeHtml(c.due)}</span>` : ""}</span></li>`).join("")
+    : `<li class="none">No open commitments yet. Tell your mentor what you're working on.</li>`;
+}
+
+const HIDDEN = () => [options.begin, options.check_in];  // app-made turns, not the user's own words
+const userTurns = () => history.filter((m) => m.role === "user" && !HIDDEN().includes(m.content)).length;
 function updateRecapButton() { $("#recap").disabled = userTurns() === 0; }
 
 function showScenario() {
@@ -249,6 +276,19 @@ function startScenario(id) {
   showScenario();
   request("chat");
   input.focus();
+}
+
+// Mentor: the mentor speaks first and follows up on open commitments.
+function checkIn() {
+  if (ws?.readyState !== WebSocket.OPEN) return setState("error", "Not connected to the companion yet.");
+  history = [{ role: "user", content: options.check_in }];  // hidden "check in" turn
+  request("chat");
+  input.focus();
+}
+
+// Tell the server this mentor conversation is over, so it can learn from it in the background.
+function endMentorSession() {
+  ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "end_session" }));
 }
 
 // ---------- server connection ----------
@@ -320,8 +360,18 @@ input.addEventListener("keydown", (e) => {
 $("#send").addEventListener("click", sendTyped);
 
 // ---------- controls ----------
+function placeThumb() {
+  const b = document.querySelector(`.modes button[data-mode="${mode}"]`), thumb = $(".modes-thumb");
+  thumb.style.setProperty("--thumb-x", b.offsetLeft + "px");
+  thumb.style.setProperty("--thumb-w", b.offsetWidth + "px");
+}
+addEventListener("resize", placeThumb);
+document.fonts?.ready.then(placeThumb);
+
 document.querySelectorAll(".modes button").forEach((b) => b.addEventListener("click", () => {
+  if (mode === "mentor" && b.dataset.mode !== "mentor") { endMentorSession(); openMemory(false); }
   mode = b.dataset.mode;
+  placeThumb();
   document.body.dataset.mode = mode;
   document.querySelectorAll(".modes button").forEach((x) => x.setAttribute("aria-checked", x === b));
   if (mode !== "practice") { scenario = null; showScenario(); }  // role-play belongs to practice mode
@@ -375,6 +425,7 @@ $("#stop").addEventListener("click", () => {
 
 $("#new").addEventListener("click", () => {
   ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "stop" }));
+  if (mode === "mentor") endMentorSession();
   current = null; history = []; scenario = null;
   stopSpeaking();
   showScenario();
@@ -497,8 +548,185 @@ async function loadOptions() {
   if (!history.length) showEmpty();  // re-render so the role-play buttons appear
 }
 
+addEventListener("beforeunload", () => { if (mode === "mentor") endMentorSession(); });
+
 if (innerWidth < 600) input.placeholder = "Speak or type…";
+placeThumb();
 showEmpty();
 loadVoices();
 loadOptions();
 connect();
+
+// ---------- mentor memory panel ----------
+const memory = $("#memory"), memoryBtn = $("#memory-btn"), memoryBody = $("#memory-body");
+let memoryTab = "profile";
+const PROFILE_FIELDS = [
+  ["name", "Name", 1], ["about", "Background", 4], ["goals", "Goals", 3],
+  ["focus", "Current focus", 2], ["style", "How to talk to me", 2],
+];
+const PROFILE_WORD_CAP = 400;
+const STATUS_LABEL = { noticed: "Noticed", improving: "Improving", resolved: "Resolved" };
+const countWords = (t) => (t.trim().match(/\S+/g) || []).length;
+
+async function api(path, method = "GET", body) {
+  const res = await fetch("/api/mentor" + path, {
+    method, headers: body ? { "Content-Type": "application/json" } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok) throw new Error(`${res.status}`);
+  return res.json();
+}
+
+function openMemory(open) {
+  if (open === !memory.hidden) return;
+  memory.hidden = !open;
+  memoryBtn.setAttribute("aria-expanded", open);
+  if (open) { openPanel(false); openVoiceMenu(false, false); renderMemory(); }
+  else input.focus();
+}
+memoryBtn.addEventListener("click", (e) => { e.stopPropagation(); openMemory(memory.hidden); });
+$("#memory-close").addEventListener("click", () => openMemory(false));
+memory.addEventListener("click", (e) => e.stopPropagation());
+document.addEventListener("click", () => openMemory(false));
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !memory.hidden) openMemory(false); });
+
+document.querySelectorAll("#memory-tabs button").forEach((b) => b.addEventListener("click", () => {
+  memoryTab = b.dataset.tab;
+  renderMemory();
+}));
+
+async function renderMemory() {
+  document.querySelectorAll("#memory-tabs button").forEach((b) =>
+    b.setAttribute("aria-selected", b.dataset.tab === memoryTab));
+  const tab = memoryTab;
+  try {
+    await { profile: renderProfile, growth: renderGrowth, commitments: renderCommitments, notes: renderNotes }[tab]();
+  } catch {
+    if (tab === memoryTab) memoryBody.innerHTML = `<p class="mem-empty">Couldn't load your memory. Is the server running?</p>`;
+  }
+}
+
+async function renderProfile() {
+  const profile = await api("/profile");
+  memoryBody.innerHTML = `
+    <p class="mem-help">Your mentor reads this before every reply. Keep it short and true.</p>
+    ${PROFILE_FIELDS.map(([key, label, rows]) => `
+      <label class="mem-field"><span>${label}</span>
+        <textarea data-key="${key}" rows="${rows}">${escapeHtml(profile[key] || "")}</textarea></label>`).join("")}
+    <div class="mem-save"><span class="word-count" id="word-count"></span>
+      <button class="btn-gold" id="profile-save">Save</button></div>`;
+  const areas = [...memoryBody.querySelectorAll("textarea")];
+  const paint = () => {
+    const n = areas.reduce((sum, a) => sum + countWords(a.value), 0);
+    const el = $("#word-count");
+    el.textContent = `${n} / ${PROFILE_WORD_CAP} words`;
+    el.classList.toggle("over", n > PROFILE_WORD_CAP);
+  };
+  areas.forEach((a) => a.addEventListener("input", paint));
+  paint();
+  $("#profile-save").addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      await api("/profile", "PUT", Object.fromEntries(areas.map((a) => [a.dataset.key, a.value])));
+      btn.textContent = "Saved";
+      setTimeout(() => { btn.textContent = "Save"; btn.disabled = false; }, 1200);
+    } catch { btn.textContent = "Try again"; btn.disabled = false; }
+  });
+}
+
+async function renderGrowth() {
+  const items = await api("/growth");
+  if (!items.length) {
+    memoryBody.innerHTML = `<p class="mem-empty">Nothing noticed yet.<br>After a few conversations, the patterns your mentor sees will show up here.</p>`;
+    return;
+  }
+  memoryBody.innerHTML = ["noticed", "improving", "resolved"].map((status) => {
+    const group = items.filter((g) => g.status === status);
+    if (!group.length) return "";
+    return `<p class="mem-group">${STATUS_LABEL[status]}</p>` + group.map((g) => `
+      <div class="mem-item" data-id="${g.id}">
+        <div class="mem-item-title">${escapeHtml(g.title)}</div>
+        ${g.detail ? `<div class="mem-item-text">${escapeHtml(g.detail)}</div>` : ""}
+        <div class="mem-meta">${escapeHtml(g.area)} · seen ${g.evidence_count}×</div>
+        <div class="mem-actions">
+          <select class="mem-select" aria-label="Status">${Object.entries(STATUS_LABEL).map(([v, l]) =>
+            `<option value="${v}"${v === g.status ? " selected" : ""}>${l}</option>`).join("")}</select>
+          <button class="mem-btn danger" data-act="delete">Delete</button>
+        </div>
+      </div>`).join("");
+  }).join("");
+  memoryBody.querySelectorAll(".mem-item").forEach((el) => {
+    const id = el.dataset.id;
+    el.querySelector("select").addEventListener("change", async (e) => {
+      await api(`/growth/${id}`, "PATCH", { status: e.target.value });
+      renderMemory();
+    });
+    el.querySelector('[data-act="delete"]').addEventListener("click", async () => {
+      await api(`/growth/${id}`, "DELETE");
+      renderMemory();
+    });
+  });
+}
+
+async function renderCommitments() {
+  const items = await api("/commitments");
+  memoryBody.innerHTML = `
+    <div class="mem-add">
+      <input class="mem-input" id="commit-text" placeholder="Something you'll do…" maxlength="300">
+      <button class="btn-gold" id="commit-add">Add</button>
+    </div>
+    ${items.length ? items.map((c) => `
+      <div class="mem-item" data-id="${c.id}">
+        <div class="mem-item-title">${escapeHtml(c.text)}</div>
+        <div class="mem-meta">${c.status === "open" ? "Open" : c.status === "done" ? "Done" : "Dropped"}${c.due ? ` · due ${escapeHtml(c.due)}` : ""}</div>
+        <div class="mem-actions">
+          ${c.status === "open" ? `<button class="mem-btn" data-act="done">Done</button>
+          <button class="mem-btn" data-act="dropped">Drop</button>` : `<button class="mem-btn" data-act="open">Reopen</button>`}
+          <button class="mem-btn danger" data-act="delete">Delete</button>
+        </div>
+      </div>`).join("") : `<p class="mem-empty">No commitments yet.<br>When you tell your mentor you'll do something, it lands here.</p>`}`;
+  const add = async () => {
+    const text = $("#commit-text").value.trim();
+    if (!text) return;
+    await api("/commitments", "POST", { text });
+    renderMemory();
+  };
+  $("#commit-add").addEventListener("click", add);
+  $("#commit-text").addEventListener("keydown", (e) => { if (e.key === "Enter") add(); });
+  memoryBody.querySelectorAll(".mem-item").forEach((el) => {
+    el.querySelectorAll("[data-act]").forEach((b) => b.addEventListener("click", async () => {
+      const act = b.dataset.act, id = el.dataset.id;
+      await (act === "delete" ? api(`/commitments/${id}`, "DELETE") : api(`/commitments/${id}`, "PATCH", { status: act }));
+      renderMemory();
+    }));
+  });
+}
+
+async function renderNotes(query = "") {
+  if (!$("#notes-q")) {
+    memoryBody.innerHTML = `
+      <div class="mem-add"><input class="mem-input" id="notes-q" type="search" placeholder="Search what your mentor remembers…"></div>
+      <div id="notes-list"></div>`;
+    let timer;
+    $("#notes-q").addEventListener("input", (e) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => renderNotes(e.target.value), 250);
+    });
+  }
+  const notes = await api("/notes?limit=100" + (query.trim() ? "&q=" + encodeURIComponent(query) : ""));
+  const kind = { fact: "About you", session: "Session", period: "Month" };
+  $("#notes-list").innerHTML = notes.length ? notes.map((n) => `
+    <div class="mem-item" data-id="${n.id}">
+      <div class="mem-item-text">${escapeHtml(n.text)}</div>
+      <div class="mem-actions"><span class="mem-meta">${kind[n.kind] || n.kind} · ${escapeHtml(n.created_at.slice(0, 10))}</span>
+        <button class="mem-btn danger" data-act="delete" style="margin-left:auto">Delete</button></div>
+    </div>`).join("")
+    : `<p class="mem-empty">${query.trim() ? "Nothing matches that." : "No notes yet.<br>Your mentor saves what it learns after each conversation."}</p>`;
+  $("#notes-list").querySelectorAll(".mem-item").forEach((el) => {
+    el.querySelector('[data-act="delete"]').addEventListener("click", async () => {
+      await api(`/notes/${el.dataset.id}`, "DELETE");
+      el.remove();
+    });
+  });
+}

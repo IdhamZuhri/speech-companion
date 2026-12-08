@@ -160,6 +160,10 @@ class LLMError(Exception):
     """A problem talking to Ollama, with a message the user can act on."""
 
 
+class OllamaUnavailable(LLMError):
+    """Ollama couldn't be reached at all (not running, or the connection dropped). Worth retrying later."""
+
+
 def _clean_history(history: list[dict], limit: int) -> list[dict]:
     return [{"role": m["role"], "content": m["content"]} for m in history[-limit:]
             if m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str)]
@@ -232,7 +236,7 @@ async def complete_json(messages: list[dict], schema: dict, client: httpx.AsyncC
         except (ValueError, KeyError, TypeError) as e:
             raise LLMError("The model did not return valid JSON") from e
     except httpx.HTTPError as e:
-        raise LLMError("Can't reach Ollama. Start it with: ollama serve") from e
+        raise OllamaUnavailable("Can't reach Ollama. Start it with: ollama serve") from e
     finally:
         if own:
             await client.aclose()

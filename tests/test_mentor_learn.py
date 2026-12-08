@@ -152,7 +152,7 @@ async def test_new_notes_get_embeddings_and_index(store):
 
 async def test_llm_failure_leaves_session_pending(store):
     s = session_with(store, "a", "b")
-    assert await process_session(store, VectorIndex(), s, fake_llm(LLMError("down")), no_embed) is False
+    assert await process_session(store, VectorIndex(), s, fake_llm(LLMError("bad json")), no_embed) is False
     assert store.pending_sessions() == [s]
     assert store.record_attempt(s) == 2  # one attempt was recorded by process_session
 
@@ -178,3 +178,62 @@ async def test_consolidate_rolls_up_old_months(store):
     assert [n.text for n in store.list_notes("session")] == ["Recent session"]
     assert all(store.get_note(i).archived for i in ids)
     assert await consolidate(store, idx, llm, no_embed, datetime.now()) == 0
+
+
+# ---------- final review fixes ----------
+
+def test_validate_strips_status_suffix_from_titles():
+    raw = {"summary": "", "facts": [], "commitments_new": [], "commitments_closed": [],
+           "growth": [{"id": None, "area": "health", "title": "Puts off the gym (noticed)", "detail": "",
+                       "status": "noticed"},
+                      {"id": None, "area": "career", "title": "Avoids feedback (Improving) ", "detail": "",
+                       "status": "improving"}]}
+    ex = validate_extraction(raw, set(), set())
+    assert [g["title"] for g in ex.growth] == ["Puts off the gym", "Avoids feedback"]
+
+
+def test_extraction_lists_growth_without_status_after_title():
+    msgs = extraction_messages([], [{"id": 3, "area": "health", "title": "Puts off the gym", "status": "noticed"}], [])
+    assert "Puts off the gym (noticed)" not in msgs[-1]["content"]
+    assert "id 3" in msgs[-1]["content"] and "title: Puts off the gym" in msgs[-1]["content"]
+
+
+async def test_growth_deleted_during_learning_is_skipped(store):
+    g = store.add_growth("health", "Skips gym")
+    s = session_with(store, "a", "b")
+
+    async def llm(messages, schema):
+        store.delete_growth(g)  # the user deletes it in the Memory panel meanwhile
+        return {"summary": "x", "facts": [{"text": "Likes chess", "importance": 3}], "commitments_closed": [],
+                "commitments_new": [{"text": "Play chess", "due": None}],
+                "growth": [{"id": g, "area": "health", "title": "Skips gym", "detail": "", "status": "noticed"}]}
+
+    assert await process_session(store, VectorIndex(), s, llm, no_embed) is True
+    assert len(store.list_notes("fact")) == 1 and store.list_growth() == []
+
+
+async def test_apply_is_all_or_nothing(store, monkeypatch):
+    s = session_with(store, "a", "b")
+    llm = fake_llm({"summary": "x", "facts": [{"text": "Likes chess", "importance": 3}], "growth": [],
+                    "commitments_new": [{"text": "Play chess", "due": None}], "commitments_closed": []})
+
+    def boom(*a, **k):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(store, "add_commitment", boom)
+    with pytest.raises(RuntimeError):
+        await process_session(store, VectorIndex(), s, llm, no_embed)
+    assert store.list_notes() == [] and store.pending_sessions() == [s]
+
+
+async def test_ollama_unreachable_does_not_use_up_attempts(store):
+    from llm import OllamaUnavailable
+    s = session_with(store, "a", "b")
+    for _ in range(5):
+        assert await process_session(store, VectorIndex(), s, fake_llm(OllamaUnavailable("down")), no_embed) is False
+    assert store.pending_sessions() == [s]
+
+
+def test_extraction_prompt_keeps_repeated_promises_open():
+    from mentor.learn import EXTRACTION_PROMPT
+    assert "Missing a deadline or promising it again is not dropping it" in EXTRACTION_PROMPT

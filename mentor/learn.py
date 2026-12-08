@@ -10,11 +10,20 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
-from llm import HIDDEN_TURNS, LLMError
+from llm import HIDDEN_TURNS, LLMError, OllamaUnavailable
 from mentor.search import VectorIndex, fts_query
 from mentor.store import GROWTH_STATUS, Store, now
 
 log = logging.getLogger("companion.mentor")
+
+
+class Interrupted(LLMError):
+    """Background learning stepped aside for a live reply. Not the model's fault, so retry for free."""
+
+
+RETRY_FREE = (OllamaUnavailable, Interrupted)  # failures that don't use up one of a session's attempts
+# The model sometimes copies the status into the title: "Puts off the gym (noticed)".
+_STATUS_SUFFIX = re.compile(r"\s*\((?:noticed|improving|resolved)\)\s*$", re.IGNORECASE)
 
 CompleteJson = Callable[[list[dict], dict], Awaitable[dict]]
 Embed = Callable[[list[str], str], Awaitable["object"]]
@@ -58,7 +67,9 @@ EXTRACTION_PROMPT = (
     "study, money, habits, english, relationships.\n"
     "- commitments_new: concrete things the user said they will do, with a due date (YYYY-MM-DD) if one "
     "was given, else null.\n"
-    "- commitments_closed: existing open commitments the user said they finished (done) or gave up (dropped).\n"
+    "- commitments_closed: only existing open commitments the user clearly said they finished (done) or "
+    "explicitly gave up (dropped). Missing a deadline or promising it again is not dropping it: leave it open, "
+    "and do not add a repeated promise again as a new commitment.\n"
     "Only use the User lines as evidence about the user. When unsure, leave a list empty rather than guess."
 )
 
@@ -75,7 +86,8 @@ class Extraction:
 def extraction_messages(transcript: list[dict], growth: list[dict], commitments: list[dict]) -> list[dict]:
     lines = [f"{'User' if m['role'] == 'user' else 'Mentor'}: {m['content']}"
              for m in transcript if m["content"] not in HIDDEN_TURNS]
-    existing = "\n".join(f"id {g['id']}: [{g['area']}] {g['title']} ({g['status']})" for g in growth) or "none"
+    existing = "\n".join(f"id {g['id']} | area: {g['area']} | status: {g['status']} | title: {g['title']}"
+                         for g in growth) or "none"
     open_items = "\n".join(f"id {c['id']}: {c['text']}" for c in commitments) or "none"
     return [{"role": "system", "content": EXTRACTION_PROMPT},
             {"role": "user", "content": f"Existing growth items:\n{existing}\n\nOpen commitments:\n{open_items}"
@@ -101,7 +113,7 @@ def validate_extraction(raw, growth_ids: set[int], commitment_ids: set[int]) -> 
             imp = f.get("importance")
             ex.facts.append((text, max(1, min(5, imp if isinstance(imp, int) else 3))))
     for g in _items(raw, "growth"):
-        gid, title, status = g.get("id"), _text(g.get("title")), g.get("status")
+        gid, title, status = g.get("id"), _STATUS_SUFFIX.sub("", _text(g.get("title"))), g.get("status")
         if not title or status not in GROWTH_STATUS or (gid is not None and gid not in growth_ids):
             continue
         ex.growth.append({"id": gid, "area": _text(g.get("area"), 40) or "general", "title": title,
@@ -139,55 +151,64 @@ def _find_duplicate(store: Store, index: VectorIndex, text: str, vec) -> int | N
 
 
 async def apply_extraction(store: Store, index: VectorIndex, session_id: int, ex: Extraction, embed: Embed) -> None:
+    """Write one session's lessons and mark it processed, all in one transaction: all or nothing."""
     texts = [t for t, _ in ex.facts] + ([ex.summary] if ex.summary else [])
-    vecs = await embed(texts, "document") if texts else None
+    vecs = await embed(texts, "document") if texts else None  # the slow part, before taking the write lock
+    new_vectors: list[tuple[int, object]] = []
 
-    for i, (text, importance) in enumerate(ex.facts):
-        vec = vecs[i] if vecs is not None else None
-        dup = _find_duplicate(store, index, text, vec)
-        if dup is not None:
-            store.update_note(dup, importance=max(store.get_note(dup).importance, importance))
-            store.touch_notes([dup])
-            continue
-        note_id = store.add_note("fact", text, importance, session_id, embedding=vec)
-        if vec is not None:
-            index.add(note_id, vec)
+    with store.transaction():
+        for i, (text, importance) in enumerate(ex.facts):
+            vec = vecs[i] if vecs is not None else None
+            dup = _find_duplicate(store, index, text, vec)
+            if dup is not None:
+                store.update_note(dup, importance=max(store.get_note(dup).importance, importance))
+                store.touch_notes([dup])
+                continue
+            note_id = store.add_note("fact", text, importance, session_id, embedding=vec)
+            if vec is not None:
+                new_vectors.append((note_id, vec))
 
-    if ex.summary:
-        vec = vecs[-1] if vecs is not None else None
-        note_id = store.add_note("session", ex.summary, 2, session_id, embedding=vec)
-        if vec is not None:
-            index.add(note_id, vec)
+        if ex.summary:
+            vec = vecs[-1] if vecs is not None else None
+            note_id = store.add_note("session", ex.summary, 2, session_id, embedding=vec)
+            if vec is not None:
+                new_vectors.append((note_id, vec))
 
-    existing = {g["id"]: g for g in store.list_growth()}
-    for g in ex.growth:
-        if g["id"] is None:
-            store.add_growth(g["area"], g["title"], g["detail"], g["status"])
-        else:
-            old = existing[g["id"]]
-            store.update_growth(g["id"], area=g["area"], title=g["title"], detail=g["detail"] or old["detail"],
-                                status=g["status"], evidence_count=old["evidence_count"] + 1, last_seen=now())
+        existing = {g["id"]: g for g in store.list_growth()}
+        for g in ex.growth:
+            if g["id"] is None:
+                store.add_growth(g["area"], g["title"], g["detail"], g["status"])
+            elif g["id"] in existing:  # the user may have deleted it in the Memory panel meanwhile
+                old = existing[g["id"]]
+                store.update_growth(g["id"], area=g["area"], title=g["title"], detail=g["detail"] or old["detail"],
+                                    status=g["status"], evidence_count=old["evidence_count"] + 1, last_seen=now())
 
-    for text, due in ex.commitments_new:
-        store.add_commitment(text, due)
-    for cid, status in ex.commitments_closed:
-        store.update_commitment(cid, status=status)
+        for text, due in ex.commitments_new:
+            store.add_commitment(text, due)
+        for cid, status in ex.commitments_closed:
+            store.update_commitment(cid, status=status)  # a deleted id simply updates nothing
+        store.mark_processed(session_id)
+
+    for note_id, vec in new_vectors:  # only once the database has them
+        index.add(note_id, vec)
 
 
 async def process_session(store: Store, index: VectorIndex, session_id: int,
                           complete_json: CompleteJson, embed: Embed) -> bool:
-    store.record_attempt(session_id)
     growth = store.list_growth()
     commitments = store.list_commitments("open")
     messages = extraction_messages(store.session_messages(session_id), growth, commitments)
     try:
         raw = await complete_json(messages, EXTRACTION_SCHEMA)
+    except RETRY_FREE as e:
+        log.info("Mentor learning postponed for session %s: %s", session_id, e)
+        return False
     except LLMError as e:
+        store.record_attempt(session_id)  # only real model failures count towards the 3 tries
         log.warning("Mentor learning failed for session %s: %s", session_id, e)
         return False
     ex = validate_extraction(raw, {g["id"] for g in growth}, {c["id"] for c in commitments})
     await apply_extraction(store, index, session_id, ex, embed)
-    store.mark_processed(session_id)
     return True
 
 

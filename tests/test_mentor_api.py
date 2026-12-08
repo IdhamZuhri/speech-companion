@@ -89,3 +89,13 @@ def test_unknown_id_404(ctx):
     assert client.delete("/api/mentor/growth/99").status_code == 404
     assert client.patch("/api/mentor/commitments/99", json={"status": "done"}).status_code == 404
     assert client.delete("/api/mentor/notes/99").status_code == 404
+
+
+def test_unavailable_memory_returns_503():
+    from mentor.api import provide
+
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_service] = provide(None)
+    r = TestClient(app).get("/api/mentor/profile")
+    assert r.status_code == 503 and "Mentor memory" in r.json()["detail"]

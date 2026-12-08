@@ -56,8 +56,8 @@ def main() -> int:
     print("Growth:     ", [g["title"] for g in growth])
     print("Commitments:", [c["text"] for c in commitments])
     print("Notes:      ", [n["text"] for n in notes][:6])
-    ok = len(growth) + len(commitments) > before[0] + before[1]
-    print("PASS" if ok else "FAIL: nothing new was learned")
+    ok = len(notes) > before[2]  # every processed session leaves at least a summary note
+    print("PASS" if ok else "FAIL: the session was not learned from")
     return 0 if ok else 1
 
 

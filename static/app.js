@@ -652,6 +652,7 @@ async function renderGrowth() {
         <div class="mem-actions">
           <select class="mem-select" aria-label="Status">${Object.entries(STATUS_LABEL).map(([v, l]) =>
             `<option value="${v}"${v === g.status ? " selected" : ""}>${l}</option>`).join("")}</select>
+          <button class="mem-btn" data-act="edit">Edit</button>
           <button class="mem-btn danger" data-act="delete">Delete</button>
         </div>
       </div>`).join("");
@@ -666,7 +667,25 @@ async function renderGrowth() {
       await api(`/growth/${id}`, "DELETE");
       renderMemory();
     });
+    el.querySelector('[data-act="edit"]').addEventListener("click", () => editGrowth(el, items.find((g) => String(g.id) === id)));
   });
+}
+
+// Fix a pattern's wording by hand (the model sometimes words them badly).
+function editGrowth(el, g) {
+  el.innerHTML = `
+    <label class="mem-field"><span>Title</span><textarea rows="1" data-f="title" maxlength="300">${escapeHtml(g.title)}</textarea></label>
+    <label class="mem-field"><span>Detail</span><textarea rows="3" data-f="detail" maxlength="300">${escapeHtml(g.detail || "")}</textarea></label>
+    <div class="mem-actions"><button class="btn-gold" data-act="save">Save</button>
+      <button class="mem-btn" data-act="cancel">Cancel</button></div>`;
+  el.querySelector('[data-act="cancel"]').addEventListener("click", renderMemory);
+  el.querySelector('[data-act="save"]').addEventListener("click", async () => {
+    const title = el.querySelector('[data-f="title"]').value.trim();
+    if (!title) return el.querySelector('[data-f="title"]').focus();
+    await api(`/growth/${g.id}`, "PATCH", { title, detail: el.querySelector('[data-f="detail"]').value.trim() });
+    renderMemory();
+  });
+  el.querySelector("textarea").focus();
 }
 
 async function renderCommitments() {

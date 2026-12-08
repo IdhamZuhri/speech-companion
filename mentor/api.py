@@ -12,6 +12,15 @@ def get_service() -> MentorService:  # replaced by the server (and by tests) via
     raise RuntimeError("Mentor service is not configured")
 
 
+def provide(service: MentorService | None):
+    """The dependency override the server installs. None means the memory file couldn't be opened."""
+    def dependency() -> MentorService:
+        if service is None:
+            raise HTTPException(503, "Mentor memory is unavailable. Check data/mentor.db and the server log.")
+        return service
+    return dependency
+
+
 class GrowthPatch(BaseModel):
     area: str | None = None
     title: str | None = None

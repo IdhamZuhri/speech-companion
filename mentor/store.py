@@ -4,6 +4,7 @@ Only the Mentor companion uses this. Everything here is plain sqlite3 (built int
 """
 import sqlite3
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -106,6 +107,18 @@ class Store:
                     if self.db.in_transaction:
                         self.db.execute("ROLLBACK")
                     raise
+
+    @contextmanager
+    def transaction(self):
+        """Group several writes so they all happen or none do."""
+        with self.lock:
+            self.db.execute("BEGIN")
+            try:
+                yield
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+            self.db.execute("COMMIT")
 
     def _write(self, sql: str, args=()) -> sqlite3.Cursor:
         with self.lock:
@@ -263,6 +276,10 @@ class Store:
     def add_message(self, session_id: int, role: str, content: str) -> None:
         self._write("INSERT INTO messages (session_id, role, content, created_at) VALUES (?,?,?,?)",
                     (session_id, role, content, now()))
+
+    def close_open_sessions(self) -> int:
+        """End sessions left open by a crash or a closed console window, so they can still be learned from."""
+        return self._write("UPDATE sessions SET ended_at=? WHERE ended_at IS NULL", (now(),)).rowcount
 
     def end_session(self, id: int) -> None:
         self._write("UPDATE sessions SET ended_at=? WHERE id=? AND ended_at IS NULL", (now(), id))

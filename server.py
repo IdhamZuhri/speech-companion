@@ -16,10 +16,8 @@ from fastapi.staticfiles import StaticFiles
 
 from llm import (BEGIN, CHECK_IN, SCENARIOS, LLMError, build_messages, build_recap_messages, complete_json,
                  embed, stream_reply)
-from mentor.api import get_service, router as mentor_router
-from mentor.search import VectorIndex
-from mentor.service import MentorService
-from mentor.store import Store
+from mentor.api import get_service, provide, router as mentor_router
+from mentor.service import MentorService, create_service
 from text import SentenceSplitter, clean_for_speech
 from tts import DEFAULT_VOICE, MAX_PAUSE, PAUSE_RANGE, SPEED, SPEED_RANGE, TTS, clamp_settings
 
@@ -56,17 +54,16 @@ async def lifespan(app: FastAPI):
     log.info("Loading Kokoro voice model...")
     state["tts"] = await asyncio.to_thread(TTS, ROOT / "models")
     log.info("Voice ready.")
-    # The Mentor companion's memory. Only the Mentor mode uses it.
-    store = Store(os.environ.get("MENTOR_DB") or ROOT / "data" / "mentor.db")
-    index = VectorIndex()
-    index.load(store)
-    mentor = MentorService(store, index, complete_json, embed)
+    # The Mentor companion's memory. Only the Mentor mode uses it; if it can't open, the other modes still work.
+    mentor = create_service(os.environ.get("MENTOR_DB") or ROOT / "data" / "mentor.db", complete_json, embed)
     state["mentor"] = mentor
-    app.dependency_overrides[get_service] = lambda: mentor
-    await mentor.start()
+    app.dependency_overrides[get_service] = provide(mentor)
+    if mentor:
+        await mentor.start()
     yield
-    await mentor.stop()
-    store.close()
+    if mentor:
+        await mentor.stop()
+        mentor.store.close()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -205,7 +202,12 @@ async def ws_endpoint(ws: WebSocket):
                 if msg["type"] == "recap":
                     messages = build_recap_messages(mode, history)
                 elif mode == "mentor":
-                    mentor: MentorService = state["mentor"]
+                    mentor: MentorService | None = state.get("mentor")
+                    if mentor is None:
+                        await conn.send({"type": "error", "turn": int(msg.get("turn", 0)),
+                                         "message": "Mentor memory is unavailable. Check data/mentor.db and the "
+                                                    "server window for details."})
+                        continue
                     messages = await mentor.prepare_turn(conn.id, history)
                     on_reply = lambda text, cid=conn.id: mentor.record_reply(cid, text)
                 else:
@@ -220,9 +222,10 @@ async def ws_endpoint(ws: WebSocket):
                 ))
             elif msg.get("type") == "stop":
                 conn.cancel()
-            elif msg.get("type") == "end_session":
+            elif msg.get("type") == "end_session" and state.get("mentor"):
                 state["mentor"].end(conn.id)
     except WebSocketDisconnect:
         conn.cancel()
-        if "mentor" in state:
+    finally:
+        if state.get("mentor"):
             state["mentor"].end(conn.id)

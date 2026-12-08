@@ -20,7 +20,7 @@ def make_service(extraction=None, embed=no_embed, idle_seconds=600):
         return extraction or {"summary": "Talked.", "facts": [], "growth": [], "commitments_new": [],
                               "commitments_closed": []}
 
-    svc = MentorService(store, VectorIndex(), complete_json, embed, idle_seconds=idle_seconds)
+    svc = MentorService(store, VectorIndex(), complete_json, embed, idle_seconds=idle_seconds, quiet_seconds=0)
     svc.llm_calls = calls
     return svc
 
@@ -132,3 +132,58 @@ async def test_worker_survives_errors(svc):
 async def test_start_and_stop(svc):
     await svc.start()
     await svc.stop()
+
+
+# ---------- final review fixes ----------
+import asyncio
+
+from mentor.service import create_service
+
+
+async def test_learning_waits_for_a_quiet_period():
+    svc = make_service()
+    svc.quiet_seconds = 60
+    sid = await two_turn_session(svc)
+    svc.reply_started()
+    svc.reply_finished()
+    await svc.run_once()
+    assert svc.store.pending_sessions() == [sid] and svc.llm_calls == []
+
+
+async def test_reply_cancels_running_extraction_without_using_an_attempt():
+    svc = make_service()
+    started, never = asyncio.Event(), asyncio.Event()
+
+    async def slow(messages, schema):
+        started.set()
+        await never.wait()
+
+    svc.complete_json = slow
+    sid = await two_turn_session(svc)
+    job = asyncio.create_task(svc.run_once())
+    await started.wait()
+    svc.reply_started()
+    await asyncio.wait_for(job, 2)
+    assert svc.store.pending_sessions() == [sid]
+    assert svc.store.record_attempt(sid) == 1  # the interrupted try was not counted
+    svc.store.close()
+
+
+async def test_start_closes_sessions_left_open_by_a_crash():
+    svc = make_service()
+    s = svc.store.start_session()
+    svc.store.add_message(s, "user", "a")
+    svc.store.add_message(s, "user", "b")
+    await svc.start()
+    await svc.stop()
+    assert svc.store.pending_sessions() == [s]
+    svc.store.close()
+
+
+def test_create_service_returns_none_for_a_broken_database(tmp_path):
+    bad = tmp_path / "mentor.db"
+    bad.write_bytes(b"this is not a database" * 100)
+    assert create_service(bad, None, None) is None
+    good = create_service(tmp_path / "ok" / "mentor.db", None, None)
+    assert good is not None
+    good.store.close()

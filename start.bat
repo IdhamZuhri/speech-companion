@@ -18,6 +18,12 @@ if errorlevel 1 (
   timeout /t 3 /nobreak >nul
 )
 
+rem The Mentor's memory search model (one time, ~274 MB). The app still works without it.
+ollama list 2>nul | findstr /b /c:"nomic-embed-text" >nul || (
+  echo [setup] Downloading the Mentor memory search model ^(~274 MB, one time^)...
+  ollama pull nomic-embed-text || echo [setup] Could not download it now; the Mentor will use word search only.
+)
+
 rem Load the model into memory now so the first reply is fast.
 powershell -NoProfile -Command "try { Invoke-RestMethod -Method Post http://localhost:11434/api/generate -Body '{\"model\":\"qwen3.5:4b\",\"keep_alive\":\"60m\"}' -TimeoutSec 120 | Out-Null } catch {}"
 

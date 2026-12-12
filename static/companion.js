@@ -74,7 +74,7 @@
     update(dt) {
       const k = 1 - Math.pow(0.002, dt);  // frame-rate independent easing
       this.mix.think = lerp(this.mix.think, this.state === "thinking" ? 1 : 0, k);
-      this.mix.speak = lerp(this.mix.speak, this.state === "speaking" ? 1 : 0, k);
+      this.mix.speak = lerp(this.mix.speak, this.state === "speaking" || this.state === "listening" ? 1 : 0, k);
       this.mix.error = lerp(this.mix.error, this.state === "error" ? 1 : 0, k);
 
       const audio = this.getAudio();

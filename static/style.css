@@ -249,6 +249,7 @@ body[data-state="ready"] .status-dot { background: #7fcf9a; box-shadow: 0 0 10px
 body[data-state="thinking"] .status-dot, body[data-state="speaking"] .status-dot { background: var(--gold); box-shadow: 0 0 10px var(--gold-glow); animation: blink 1s infinite; }
 body[data-state="error"] .status { color: var(--danger); text-transform: none; letter-spacing: .01em; font-size: 13px; }
 body[data-state="error"] .status-dot { background: var(--danger); }
+body[data-state="listening"] .status-dot { background: #e8836b; box-shadow: 0 0 10px rgba(232,131,107,.75); animation: blink .8s infinite; }
 @keyframes blink { 50% { opacity: .35; } }
 
 /* ---------- conversation ---------- */
@@ -351,12 +352,26 @@ body[data-state="error"] .status-dot { background: var(--danger); }
   transition: border-color .3s, box-shadow .3s;
 }
 .composer:focus-within { border-color: rgba(216,180,106,.4); box-shadow: 0 20px 60px -20px rgba(0,0,0,.8), 0 0 0 4px rgba(216,180,106,.08); }
-.composer .mic { color: var(--gold); margin-bottom: 11px; }
+/* built-in mic: shown only when speech-to-text is available */
+.mic-btn { display: none; margin-left: -8px; background: transparent; border-color: var(--hairline); color: var(--gold); touch-action: none; }
+.has-mic .mic-btn { display: grid; }
+.mic-btn:hover { border-color: rgba(216,180,106,.45); }
+body.recording .mic-btn {
+  background: var(--gold); color: #1a1408; border-color: transparent;
+  animation: mic-pulse 1.4s ease-out infinite;
+}
+body.transcribing .mic-btn { opacity: .55; pointer-events: none; }
+@keyframes mic-pulse {
+  0% { box-shadow: 0 0 0 0 rgba(216,180,106,.55); }
+  100% { box-shadow: 0 0 0 14px rgba(216,180,106,0); }
+}
+@media (prefers-reduced-motion: reduce) { body.recording .mic-btn { animation: none; box-shadow: 0 0 0 4px rgba(216,180,106,.35); } }
 textarea {
   flex: 1; resize: none; border: 0; outline: none; background: none;
   min-height: 40px; max-height: 160px; padding: 8px 0; line-height: 1.5; font-size: 16px; color: var(--text);
 }
 textarea::placeholder { color: #8a847a; }
+.composer textarea:focus-visible { outline: none; }  /* the composer glows when focused */
 .round-btn {
   display: grid; place-items: center; flex: none;
   width: 42px; height: 42px; border-radius: 50%; border: 1px solid transparent;

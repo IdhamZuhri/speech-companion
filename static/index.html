@@ -129,7 +129,10 @@
 
   <footer class="dock">
     <div class="composer">
-      <svg class="ico mic" aria-hidden="true"><use href="#i-mic"/></svg>
+      <button id="mic" class="round-btn mic-btn" aria-label="Speak (hold, or tap to start and stop)"
+              title="Hold to speak (Right Ctrl)">
+        <svg class="ico" aria-hidden="true"><use href="#i-mic"/></svg>
+      </button>
       <label for="input" class="sr-only">Message</label>
       <textarea id="input" rows="1" placeholder="Speak with OpenWhispr, or type…" autocomplete="off"></textarea>
       <button id="stop" class="round-btn ghost" aria-label="Stop speaking" title="Stop">
@@ -139,7 +142,7 @@
         <svg class="ico" aria-hidden="true"><use href="#i-send"/></svg>
       </button>
     </div>
-    <p class="hint">Dictated words send on their own · typed words send with <kbd>Enter</kbd></p>
+    <p class="hint" id="hint">Dictated words send on their own · typed words send with <kbd>Enter</kbd></p>
   </footer>
 
   <div id="start" class="splash">

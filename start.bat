@@ -8,6 +8,12 @@ if not exist ".venv\Scripts\python.exe" (
   ".venv\Scripts\python" -m pip install -q -r requirements.txt || goto :fail
 )
 
+rem Environments made before built-in speech-to-text need its package (one time).
+".venv\Scripts\python" -c "import sherpa_onnx" 2>nul || (
+  echo [setup] Installing speech-to-text package...
+  ".venv\Scripts\python" -m pip install -q -r requirements.txt || goto :fail
+)
+
 ".venv\Scripts\python" scripts\download_models.py || goto :fail
 
 rem Start Ollama if it isn't already answering.

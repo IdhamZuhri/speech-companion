@@ -2,16 +2,18 @@
 
 A local, free voice companion for **speaking practice**, **thinking out loud**, and a personal **mentor** that remembers you.
 
-You speak → OpenWhispr types your words into the chat → Qwen (via Ollama) replies → the reply appears as a chat bubble and is read aloud by Kokoro.
+You speak → Parakeet (built in, on your PC) writes down exactly what you said → Qwen (via Ollama) replies → the reply appears as a chat bubble and is read aloud by Kokoro.
 
 ## Run
 
-Double-click `start.bat`. On first run it sets up Python packages and downloads the voice model (~340 MB). Then it opens http://localhost:8765.
+Double-click `start.bat`. On first run it sets up Python packages and downloads the voice model (~340 MB) and the speech-to-text model (~500 MB download, ~630 MB on disk). Then it opens http://localhost:8765.
 
 1. Click **Click to start**. This lets the browser play sound.
 2. Pick a mode: **Speaking practice**, **Thinking out loud** or **Mentor**.
-3. Use your OpenWhispr hotkey and speak. The text lands in the chat box and is sent automatically about 0.8 s after it stops arriving.
+3. **Hold `Right Ctrl`** (or hold the 🎤 button), speak, and release to send. Or tap it once to start and again to send. The first time, the browser asks for microphone access.
 4. You can also type and press **Enter**. Text you type is never sent automatically.
+
+Talking while the companion speaks interrupts it.
 
 **Stop** cuts the voice off. **🔊** replays a reply. **New** clears the conversation.
 
@@ -20,7 +22,13 @@ Double-click `start.bat`. On first run it sets up Python packages and downloads 
 - **Settings** (sliders icon): voice speed, pause between phrases, and correction strength. *Off* means no corrections, *Gentle* means at most one per reply, and *Coach* means up to three, each with a reason. Settings are remembered in your browser.
 - **Session recap** (sparkle icon): a short summary of the session. In practice mode it covers what went well, mistakes to watch, useful phrases and next time. In think mode it covers the main idea, assumptions, open questions and the next step.
 
-**Tip:** turn off OpenWhispr's AI cleanup while practising, so the companion hears your real mistakes.
+### Speech-to-text
+- **Model:** NVIDIA Parakeet 0.6B (English), the same model OpenWhispr offers. It runs through sherpa-onnx on the CPU, takes about 1 s per 10 s of speech, and leaves the GPU free for Qwen.
+- **Word for word:** nothing cleans up or corrects the transcript, so in Speaking practice the companion hears your real mistakes.
+- **Fast:** speech is transcribed while you talk. At each pause, the part so far is sent, so when you release only the last few words are left.
+- **Accuracy:** the mic is recorded raw (no browser noise suppression). Half a second from before your press is kept, so your first word isn't cut off.
+- **English only.** Words in other languages will come out wrong.
+- **Dictation apps still work:** OpenWhispr or any app that pastes into the chat box is still sent automatically. If you use one in practice mode, turn off its AI cleanup.
 
 ## Mentor
 
@@ -44,7 +52,7 @@ The third mode is a personal mentor that **remembers you**. Bring it anything: c
 
 - Ollama with `qwen3.5:4b` (`ollama pull qwen3.5:4b`).
 - Python 3.12.
-- OpenWhispr for speech-to-text, set to paste into the focused window.
+- A microphone. Speech-to-text is built in, so no other app is needed.
 
 ## Parts
 
@@ -53,6 +61,7 @@ The third mode is a personal mentor that **remembers you**. Bring it anything: c
 | `server.py` | FastAPI server and WebSocket; streams reply text and voice to the browser |
 | `llm.py` | Ollama streaming client and the two mode prompts (edit wording here) |
 | `tts.py` | Kokoro voice (kokoro-onnx, CPU) |
+| `stt.py` | Parakeet speech-to-text (sherpa-onnx, CPU); `/api/transcribe` in `server.py` |
 | `text.py` | Sentence splitting and markdown/emoji cleanup before speaking |
 | `mentor/` | Mentor memory: SQLite store, search, context, background learning, Memory API |
 | `static/` | Chat page |

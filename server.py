@@ -3,6 +3,7 @@ import asyncio
 import base64
 import logging
 import os
+import re
 import sys
 import time
 import uuid
@@ -10,14 +11,16 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, Response
+import numpy as np
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from llm import (BEGIN, CHECK_IN, SCENARIOS, LLMError, build_messages, build_recap_messages, complete_json,
                  embed, stream_reply)
 from mentor.api import get_service, provide, router as mentor_router
 from mentor.service import MentorService, create_service
+from stt import MAX_RATE, MAX_SECONDS, MIN_RATE, STT, model_ready
 from text import SentenceSplitter, clean_for_speech
 from tts import DEFAULT_VOICE, MAX_PAUSE, PAUSE_RANGE, SPEED, SPEED_RANGE, TTS, clamp_settings
 
@@ -54,6 +57,17 @@ async def lifespan(app: FastAPI):
     log.info("Loading Kokoro voice model...")
     state["tts"] = await asyncio.to_thread(TTS, ROOT / "models")
     log.info("Voice ready.")
+    # Built-in speech-to-text. Without it the mic button is hidden and dictation apps still work.
+    stt_dir = ROOT / "models" / "parakeet"
+    if model_ready(stt_dir):
+        try:
+            log.info("Loading Parakeet speech-to-text model...")
+            state["stt"] = await asyncio.to_thread(STT, stt_dir)
+            log.info("Speech-to-text ready.")
+        except Exception:
+            log.exception("Speech-to-text failed to load; the mic button is off")
+    else:
+        log.warning("Speech-to-text model missing (models/parakeet); run start.bat to download it")
     # The Mentor companion's memory. Only the Mentor mode uses it; if it can't open, the other modes still work.
     mentor = create_service(os.environ.get("MENTOR_DB") or ROOT / "data" / "mentor.db", complete_json, embed)
     state["mentor"] = mentor
@@ -67,13 +81,33 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
+
+
+@app.middleware("http")
+async def always_fresh_page(request: Request, call_next):
+    """Make the browser re-check the page files on every load (cheap: unchanged files answer 304),
+    so an update never leaves it running a stale mix of old and new HTML, CSS and JS."""
+    response = await call_next(request)
+    if request.url.path == "/" or request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
 app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
 app.include_router(mentor_router)
 
 
+def versioned(html: str) -> str:
+    """Add each CSS/JS file's modification time to its URL, so the browser can never run an old copy."""
+    def stamp(m: re.Match) -> str:
+        f = ROOT / "static" / m.group(1)
+        return f"/static/{m.group(1)}?v={f.stat().st_mtime_ns}" if f.is_file() else m.group(0)
+    return re.sub(r"/static/([\w./-]+\.(?:css|js))", stamp, html)
+
+
 @app.get("/")
 async def index():
-    return FileResponse(ROOT / "static" / "index.html")
+    return HTMLResponse(versioned((ROOT / "static" / "index.html").read_text(encoding="utf-8")))
 
 
 @app.get("/api/voices")
@@ -106,7 +140,28 @@ async def options():
         "check_in": CHECK_IN,
         "speed": {"default": SPEED, "min": SPEED_RANGE[0], "max": SPEED_RANGE[1]},
         "pause": {"default": MAX_PAUSE, "min": PAUSE_RANGE[0], "max": PAUSE_RANGE[1]},
+        "stt": "stt" in state,
     }
+
+
+@app.post("/api/transcribe")
+async def transcribe(request: Request, rate: int = 16000):
+    """Body: mono audio at `rate` Hz as raw little-endian float32 samples. Returns the words, unedited."""
+    stt: STT | None = state.get("stt")
+    if stt is None:
+        raise HTTPException(503, "Speech-to-text is not available")
+    if not MIN_RATE <= rate <= MAX_RATE:
+        raise HTTPException(400, "Unsupported sample rate")
+    body = await request.body()
+    if len(body) % 4:
+        raise HTTPException(400, "Audio must be float32 samples")
+    if len(body) > MAX_SECONDS * rate * 4:
+        raise HTTPException(413, f"Recording is longer than {MAX_SECONDS // 60} minutes")
+    samples = np.frombuffer(body, dtype="<f4")
+    started = time.perf_counter()
+    text = await asyncio.to_thread(stt.transcribe, samples, rate)
+    log.info("Transcribed %.1fs of speech in %.2fs", len(samples) / rate, time.perf_counter() - started)
+    return {"text": text}
 
 
 class Connection:

@@ -55,6 +55,8 @@ function setState(state, text) {
   presence?.setState(state);
 }
 function idleStatus() {
+  if (mic.recording) return setState("listening", "Listening");
+  if (mic.busy) return setState("thinking", "Transcribing");
   if (ws?.readyState !== WebSocket.OPEN) return setState("error", "Reconnecting to the companion…");
   if (player.playing) return setState("speaking", "Speaking");
   if (current && !current.done) return setState("thinking", "Thinking");
@@ -107,12 +109,161 @@ const player = {
   },
 };
 
+// ---------- built-in speech-to-text: record the mic, the server transcribes it word for word ----------
+// Audio is sent at the mic's own rate; the server resamples it properly. Nothing rewrites the words.
+// To keep the wait after release short, speech is transcribed while you talk: at each real pause
+// (silence, never mid-word) the part so far goes to the server, so on release only the last bit is left.
+const PREROLL_S = 0.5;          // audio kept from just before the press, so the first word is never cut
+const MIN_S = 0.3, MAX_S = 180; // shorter is ignored as an accidental tap; longer stops on its own
+const HOLD_MS = 350;            // held longer than this = push-to-talk (release sends); a tap toggles
+const MIC_IDLE_MS = 5 * 60 * 1000;  // release the mic after this long unused
+const PAUSE_S = 0.7;            // silence this long ends a part...
+const MIN_VOICED_S = 0.5;       // ...once the part holds at least this much speech
+const mic = {
+  enabled: false, ctx: null, stream: null, analyser: null, ring: [], busy: false, idleTimer: null, cancelled: false,
+  seg: null,      // the part being recorded: {chunks, voiced, silent, peak} (voiced/silent in samples)
+  parts: [],      // promises of the text of parts already sent, in order
+  samples: 0, floor: Infinity,  // total recorded; quietest block heard (the room's noise level)
+  get recording() { return this.seg !== null; },
+  async open() {
+    if (this.stream) return;
+    // Raw signal: browser noise suppression and echo cancellation can smear words the model would hear.
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: {
+      channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: true } });
+    try {
+      const ctx = new AudioContext();
+      await ctx.audioWorklet.addModule("/static/recorder-worklet.js");
+      const src = ctx.createMediaStreamSource(stream);
+      const node = new AudioWorkletNode(ctx, "recorder");
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 512; analyser.smoothingTimeConstant = 0.6;
+      src.connect(analyser); src.connect(node);
+      node.port.onmessage = (e) => this.onBlock(e.data);
+      Object.assign(this, { ctx, stream, analyser, ring: [] });
+    } catch (e) { stream.getTracks().forEach((t) => t.stop()); throw e; }
+  },
+  onBlock(block) {
+    if (this.recording) {
+      const rate = this.ctx.sampleRate, seg = this.seg;
+      let sum = 0;
+      for (let i = 0; i < block.length; i++) sum += block[i] * block[i];
+      const rms = Math.sqrt(sum / block.length);
+      this.floor = Math.max(Math.min(this.floor, rms), 5e-4);
+      seg.peak = Math.max(seg.peak, rms);
+      // Silent = near the room's noise level and far below this part's speech. Unsure counts as speech,
+      // so a soft word is never treated as a pause; at worst a part just runs on until release.
+      const silent = rms < Math.max(this.floor * 3, 0.004) && rms < seg.peak * 0.15;
+      seg.chunks.push(block); this.samples += block.length;
+      if (silent) seg.silent += block.length; else { seg.voiced += block.length; seg.silent = 0; }
+      if (seg.voiced >= MIN_VOICED_S * rate && seg.silent >= PAUSE_S * rate) splitAtPause();
+      if (this.samples > MAX_S * rate) stopRecording();
+    } else {
+      this.ring.push(block);
+      let n = this.ring.reduce((s, b) => s + b.length, 0);
+      while (n - this.ring[0].length >= PREROLL_S * this.ctx.sampleRate) n -= this.ring.shift().length;
+    }
+  },
+  close() {
+    if (this.recording || this.busy || !this.stream) return;
+    this.stream.getTracks().forEach((t) => t.stop());
+    this.ctx.close();
+    Object.assign(this, { ctx: null, stream: null, analyser: null, ring: [] });
+  },
+};
+
+function micError(e) {
+  if (e?.name === "NotAllowedError") return "Microphone blocked. Allow it from the icon in the address bar.";
+  if (e?.name === "NotFoundError") return "No microphone found. Plug one in and try again.";
+  return "Couldn't open the microphone: " + (e?.message || e);
+}
+
+async function startRecording() {
+  mic.cancelled = false;
+  try { await mic.open(); } catch (e) { setState("error", micError(e)); return; }
+  if (mic.ctx.state === "suspended") await mic.ctx.resume();
+  if (mic.recording || mic.cancelled) return;
+  if (player.playing || (current && !current.done)) stopReply();  // talking over the companion interrupts it
+  clearTimeout(mic.idleTimer);
+  mic.parts = []; mic.floor = Infinity;
+  mic.seg = { chunks: mic.ring, voiced: 0, silent: 0, peak: 0 };
+  mic.samples = mic.ring.reduce((s, b) => s + b.length, 0); mic.ring = [];
+  document.body.classList.add("recording");
+  idleStatus();
+}
+
+// Send audio blocks to the server; resolves to the words heard (unedited).
+async function transcribeChunks(chunks, rate) {
+  const pcm = new Float32Array(chunks.reduce((s, c) => s + c.length, 0));
+  let at = 0;
+  for (const c of chunks) { pcm.set(c, at); at += c.length; }
+  const res = await fetch(`/api/transcribe?rate=${rate}`, {
+    method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: pcm.buffer });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || `server said ${res.status}`);
+  return (data.text || "").trim();
+}
+
+// A pause: send the part so far, cut in the middle of the silence, and keep recording into a new part.
+function splitAtPause() {
+  const seg = mic.seg, rate = mic.ctx.sampleRate;
+  let keep = seg.silent / 2;  // the second half of the silence leads into the next part
+  const next = [];
+  while (keep > 0 && seg.chunks.length) { const c = seg.chunks.pop(); next.unshift(c); keep -= c.length; }
+  const part = transcribeChunks(seg.chunks, rate);
+  part.catch(() => {});  // reported when the recording ends
+  mic.parts.push(part);
+  mic.seg = { chunks: next, voiced: 0, silent: 0, peak: 0 };
+}
+
+// Throw the recording away without sending anything (parts already sent are ignored).
+function cancelRecording() {
+  mic.cancelled = true;  // also stops a recording that is still starting up
+  if (!mic.recording) return;
+  mic.seg = null; mic.parts = [];
+  document.body.classList.remove("recording");
+  mic.idleTimer = setTimeout(() => mic.close(), MIC_IDLE_MS);
+  idleStatus();
+}
+
+async function stopRecording() {
+  if (!mic.recording) return;
+  const seg = mic.seg, rate = mic.ctx.sampleRate, parts = mic.parts;
+  mic.seg = null; mic.parts = [];
+  document.body.classList.remove("recording");
+  mic.idleTimer = setTimeout(() => mic.close(), MIC_IDLE_MS);
+  if (mic.samples < MIN_S * rate) return idleStatus();
+  // The last part, unless it's only the silence after the final pause.
+  if (seg.voiced > 0 || !parts.length) parts.push(transcribeChunks(seg.chunks, rate));
+  mic.busy = true; document.body.classList.add("transcribing"); idleStatus();
+  let text = "", error = null;
+  try { text = (await Promise.all(parts)).filter(Boolean).join(" "); } catch (e) { error = e; }
+  mic.busy = false; document.body.classList.remove("transcribing");
+  if (error) return setState("error", "Couldn't transcribe: " + error.message);
+  if (!text) return setState("ready", "Didn't catch that. Try again");
+  send(`${input.value.trim()} ${text}`);  // keeps anything already typed in the box
+}
+
+// Press: start (or, if already recording, stop). Release: stop only if it was held (push-to-talk).
+let micPressedAt = 0;
+function micDown() {
+  if (!mic.enabled || mic.busy) return;
+  if (mic.recording) { micPressedAt = 0; stopRecording(); return; }
+  micPressedAt = performance.now();
+  startRecording();
+}
+function micUp() {
+  if (mic.recording && micPressedAt && performance.now() - micPressedAt > HOLD_MS) stopRecording();
+  micPressedAt = 0;
+}
+
 // Live voice data for the companion visual: loudness (rms) and frequency bins.
+// While recording it shows the user's voice; otherwise the companion's.
 const wave = new Uint8Array(512), freq = new Uint8Array(256);
 function getAudio() {
-  if (!player.analyser || !player.playing) return null;
-  player.analyser.getByteTimeDomainData(wave);
-  player.analyser.getByteFrequencyData(freq);
+  const analyser = mic.recording ? mic.analyser : player.playing ? player.analyser : null;
+  if (!analyser) return null;
+  analyser.getByteTimeDomainData(wave);
+  analyser.getByteFrequencyData(freq);
   let sum = 0;
   for (const v of wave) { const x = (v - 128) / 128; sum += x * x; }
   return { rms: Math.sqrt(sum / wave.length), freq };
@@ -416,12 +567,41 @@ document.querySelectorAll("#correction button").forEach((b) => b.addEventListene
   settings.correction = b.dataset.v; saveSettings(); paintCorrection();
 }));
 
-$("#stop").addEventListener("click", () => {
+function stopReply() {
   ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "stop" }));
   finishCurrent();
   stopSpeaking();
-  input.focus();
+}
+$("#stop").addEventListener("click", () => { stopReply(); input.focus(); });
+
+// Mic: hold the button or Right Ctrl to talk and release to send, or tap once to start and again to send.
+const micBtn = $("#mic");
+micBtn.addEventListener("pointerdown", (e) => {
+  if (e.button !== 0) return;
+  e.preventDefault();  // keep the text box focused
+  micBtn.setPointerCapture(e.pointerId);
+  micDown();
 });
+micBtn.addEventListener("pointerup", micUp);
+micBtn.addEventListener("pointercancel", micUp);
+micBtn.addEventListener("click", (e) => { if (e.detail === 0) { micDown(); micPressedAt = 0; } });  // keyboard
+// Right Ctrl alone does nothing in the browser or Windows, so it's free to be the speak key.
+// Left Ctrl is untouched. If another key is pressed while it's held (Ctrl+C, Ctrl+V…), it was a
+// shortcut, not speech: the recording is thrown away and the shortcut works as usual.
+let speakKeyHeld = false;
+document.addEventListener("keydown", (e) => {
+  if (!mic.enabled) return;
+  if (e.code === "ControlRight") {
+    if (!e.repeat) { speakKeyHeld = true; micDown(); }
+  } else if (speakKeyHeld) {
+    speakKeyHeld = false; micPressedAt = 0;
+    cancelRecording();
+  }
+});
+document.addEventListener("keyup", (e) => {
+  if (e.code === "ControlRight" && speakKeyHeld) { speakKeyHeld = false; micUp(); }
+});
+addEventListener("blur", micUp);  // a hold can't be released while the window is in the background
 
 $("#new").addEventListener("click", () => {
   ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "stop" }));
@@ -441,7 +621,7 @@ $("#start-btn").addEventListener("click", () => {
   input.focus();
 });
 
-// Keep the text box focused so OpenWhispr always types into it.
+// Keep the text box focused so dictation apps (like OpenWhispr) can still type into it.
 window.addEventListener("focus", () => input.focus());
 // ---------- voice menu ----------
 // Kokoro ids look like "af_heart": a/b = American/British, f/m = female/male, then the name.
@@ -545,6 +725,12 @@ async function loadOptions() {
   bindSlider("speed", "speed", (v) => v.toFixed(2) + "×");
   bindSlider("pause", "pause", (v) => v.toFixed(2) + " s");
   paintCorrection();
+  mic.enabled = !!options.stt && !!navigator.mediaDevices?.getUserMedia;
+  document.body.classList.toggle("has-mic", mic.enabled);
+  if (mic.enabled) {
+    input.placeholder = innerWidth < 600 ? "Speak or type…" : "Hold Right Ctrl to speak, or type…";
+    $("#hint").innerHTML = "Hold <kbd>Right Ctrl</kbd> or the mic to speak, and release to send · typed words send with <kbd>Enter</kbd>";
+  }
   if (!history.length) showEmpty();  // re-render so the role-play buttons appear
 }
 

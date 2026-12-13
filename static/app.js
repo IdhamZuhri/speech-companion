@@ -169,11 +169,32 @@ const mic = {
   ending: false,                // the reply countdown is showing
   vadLive: false, voice: false, // the server's voice detector is hearing this recording; is it hearing speech
   get recording() { return this.seg !== null; },
+  deviceId: null,    // the microphone the open stream comes from (null: the system default)
+  label: "", fellBack: false,  // its name; whether the chosen one couldn't be opened
   async open() {
+    const want = await chosenMic();
+    // The chosen microphone changed since the stream opened: start again on the new one.
+    if (this.stream && this.deviceId !== want && !this.recording) {
+      this.stream.getTracks().forEach((t) => t.stop());
+      this.ctx.close();
+      Object.assign(this, { ctx: null, stream: null, analyser: null, ring: [] });
+    }
     if (this.stream) return;
     // Raw signal: browser noise suppression and echo cancellation can smear words the model would hear.
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: {
-      channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: true } });
+    const audio = { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: true };
+    let stream, used = want;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: want ? { ...audio, deviceId: { exact: want } } : audio });
+    } catch (e) {
+      if (!want || !["OverconstrainedError", "NotFoundError", "NotReadableError"].includes(e?.name)) throw e;
+      // The chosen microphone is gone (earbuds off or out of range): use the default one instead.
+      stream = await navigator.mediaDevices.getUserMedia({ audio });
+      used = null;
+    }
+    this.deviceId = used;
+    this.label = stream.getAudioTracks()[0]?.label || "";
+    this.fellBack = Boolean(want && !used);
+    paintMics();
     try {
       // 16 kHz is what the speech models hear: the browser resamples cleanly and uploads are small.
       let ctx = new AudioContext({ sampleRate: VAD_RATE }), src;
@@ -224,6 +245,20 @@ const mic = {
     Object.assign(this, { ctx: null, stream: null, analyser: null, ring: [] });
   },
 };
+
+// The chosen microphone's current id, or null for the system default. Ids can change when a
+// Bluetooth device is paired again, so fall back to finding it by name.
+async function micInputs() {
+  try { return (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "audioinput"); }
+  catch { return []; }
+}
+async function chosenMic() {
+  if (!settings.mic) return null;
+  const inputs = await micInputs();
+  const hit = inputs.find((d) => d.deviceId === settings.mic) ||
+              (settings.micLabel && inputs.find((d) => d.label === settings.micLabel));
+  return hit ? hit.deviceId : settings.mic;  // not listed now: try it anyway, open() falls back
+}
 
 function micError(e) {
   if (e?.name === "NotAllowedError") return "Microphone blocked. Allow it from the icon in the address bar.";
@@ -697,6 +732,36 @@ function paintPatience() {
 document.querySelectorAll("#patience button").forEach((b) => b.addEventListener("click", () => {
   settings.patience = b.dataset.v; saveSettings(); paintPatience();
 }));
+
+// Microphone picker: lists the inputs each time the panel opens or a device comes or goes.
+const micSelect = $("#mic-device");
+async function paintMics() {
+  if (!mic.enabled) return;
+  const inputs = (await micInputs()).filter((d) => d.deviceId !== "default" && d.deviceId !== "communications");
+  const named = inputs.some((d) => d.label);
+  const current = await chosenMic();
+  micSelect.replaceChildren(new Option("System default", ""),
+    ...inputs.map((d, i) => new Option(d.label || `Microphone ${i + 1}`, d.deviceId)));
+  if (current && !inputs.some((d) => d.deviceId === current))  // chosen but not connected right now
+    micSelect.add(new Option(`${settings.micLabel || "Chosen microphone"} (not connected)`, current));
+  micSelect.value = current || "";
+  const help = $("#mic-help");
+  help.classList.toggle("warn", Boolean(mic.stream && mic.fellBack));
+  help.textContent = mic.stream && mic.fellBack
+    ? `Couldn’t open the chosen microphone, so it’s listening through: ${mic.label || "the default"}`
+    : mic.stream ? `Listening through: ${mic.label || "the default microphone"}`
+    : named ? "Using Bluetooth earbuds? Pick their “Headset” or “Hands-Free” entry."
+    : "Names show up once you’ve let the app use the microphone (talk to it once).";
+}
+micSelect.addEventListener("change", () => {
+  const opt = micSelect.selectedOptions[0];
+  settings.mic = micSelect.value || null;
+  settings.micLabel = settings.mic ? opt.textContent.replace(/ \(not connected\)$/, "") : null;
+  saveSettings();
+  mic.close();  // free the old one now if idle; otherwise the switch happens next time it listens
+});
+settingsBtn.addEventListener("click", () => { if (!panel.hidden) paintMics(); });
+navigator.mediaDevices?.addEventListener?.("devicechange", () => { if (!panel.hidden) paintMics(); });
 
 function stopReply() {
   ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "stop" }));

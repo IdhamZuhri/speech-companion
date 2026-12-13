@@ -10,16 +10,21 @@ Double-click `start.bat`. On first run it sets up Python packages and downloads 
 
 1. Click **Click to start**. This lets the browser play sound.
 2. Pick a mode: **Speaking practice**, **Thinking out loud** or **Mentor**.
-3. **Hold `Right Ctrl`** (or hold the 🎤 button), speak, and release to send. Or tap it once to start and again to send. The first time, the browser asks for microphone access.
+3. **Tap `Right Ctrl`** (or the 🎤 button) and just talk. The first time, the browser asks for microphone access.
+   - When you finish, the companion replies on its own, then **listens again**, so the conversation keeps going hands-free.
+   - **Pausing to think is fine.** It decides by how finished your words sound: after a full sentence it replies soon, but if you stop on a word like *and*, *because* or *the*, it waits much longer. A ring fills around the mic just before it replies. Keep talking and the ring resets.
+   - **Tap again** to get the reply right away. Tapping before you've said anything, or pressing `Esc`, stops listening. It also stops by itself after 60 seconds of silence.
+   - **Hold** `Right Ctrl` instead for push-to-talk: it sends when you release.
 4. You can also type and press **Enter**. Text you type is never sent automatically.
 
-Talking while the companion speaks interrupts it.
+The mic is off while the companion speaks, so it never hears itself. Tap to interrupt it.
+A small voice detector (Silero VAD) tells your voice from fan, typing and room noise, so it knows when you've stopped even on a loud laptop.
 
 **Stop** cuts the voice off. **🔊** replays a reply. **New** clears the conversation.
 
 ### Extras
 - **Role-play** (Speaking practice): pick a real situation on the start screen: *Meeting someone new*, *Ordering food*, *Travel & directions*, *Job interview*, *Work meeting* or *Phone call for help*. The companion speaks first, in character. Edit or add situations in `SCENARIOS` in `llm.py`.
-- **Settings** (sliders icon): voice speed, pause between phrases, and correction strength. *Off* means no corrections, *Gentle* means at most one per reply, and *Coach* means up to three, each with a reason. Settings are remembered in your browser.
+- **Settings** (sliders icon): voice speed, pause between phrases, correction strength, and **Wait before replying**. For corrections, *Off* means none, *Gentle* means at most one per reply, and *Coach* means up to three, each with a reason. For waiting, *Quick*, *Normal* or *Patient* (the default) sets how long it waits through your pauses. Settings are remembered in your browser.
 - **Session recap** (sparkle icon): a short summary of the session. In practice mode it covers what went well, mistakes to watch, useful phrases and next time. In think mode it covers the main idea, assumptions, open questions and the next step.
 
 ### Speech-to-text
@@ -61,7 +66,7 @@ The third mode is a personal mentor that **remembers you**. Bring it anything: c
 | `server.py` | FastAPI server and WebSocket; streams reply text and voice to the browser |
 | `llm.py` | Ollama streaming client and the two mode prompts (edit wording here) |
 | `tts.py` | Kokoro voice (kokoro-onnx, CPU) |
-| `stt.py` | Parakeet speech-to-text (sherpa-onnx, CPU); `/api/transcribe` in `server.py` |
+| `stt.py` | Parakeet speech-to-text and Silero voice detection (sherpa-onnx, CPU); `/api/transcribe` and the `/ws` mic stream in `server.py` |
 | `text.py` | Sentence splitting and markdown/emoji cleanup before speaking |
 | `mentor/` | Mentor memory: SQLite store, search, context, background learning, Memory API |
 | `static/` | Chat page |

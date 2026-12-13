@@ -91,6 +91,15 @@
           </div>
           <p class="field-help" id="correction-help"></p>
         </div>
+        <div class="field">
+          <div class="field-head"><span id="patience-label">Wait before replying</span><small>When you pause</small></div>
+          <div class="seg" id="patience" role="radiogroup" aria-labelledby="patience-label">
+            <button data-v="quick" role="radio">Quick</button>
+            <button data-v="normal" role="radio">Normal</button>
+            <button data-v="patient" role="radio">Patient</button>
+          </div>
+          <p class="field-help" id="patience-help"></p>
+        </div>
       </div>
     </div>
   </header>
@@ -129,8 +138,8 @@
 
   <footer class="dock">
     <div class="composer">
-      <button id="mic" class="round-btn mic-btn" aria-label="Speak (hold, or tap to start and stop)"
-              title="Hold to speak (Right Ctrl)">
+      <button id="mic" class="round-btn mic-btn" aria-label="Talk (tap for conversation, hold to talk and release to send)"
+              title="Tap to talk, hold for push-to-talk (Right Ctrl)">
         <svg class="ico" aria-hidden="true"><use href="#i-mic"/></svg>
       </button>
       <label for="input" class="sr-only">Message</label>

@@ -1,6 +1,7 @@
 """Speech Companion server: browser chat <-> Ollama (text) <-> Kokoro (voice)."""
 import asyncio
 import base64
+import json
 import logging
 import os
 import re
@@ -20,7 +21,7 @@ from llm import (BEGIN, CHECK_IN, SCENARIOS, LLMError, build_messages, build_rec
                  embed, stream_reply)
 from mentor.api import get_service, provide, router as mentor_router
 from mentor.service import MentorService, create_service
-from stt import MAX_RATE, MAX_SECONDS, MIN_RATE, STT, model_ready
+from stt import MAX_RATE, MAX_SECONDS, MIN_RATE, STT, SpeechDetector, model_ready
 from text import SentenceSplitter, clean_for_speech
 from tts import DEFAULT_VOICE, MAX_PAUSE, PAUSE_RANGE, SPEED, SPEED_RANGE, TTS, clamp_settings
 
@@ -68,6 +69,14 @@ async def lifespan(app: FastAPI):
             log.exception("Speech-to-text failed to load; the mic button is off")
     else:
         log.warning("Speech-to-text model missing (models/parakeet); run start.bat to download it")
+    # Voice detection, so conversation mode knows when you've stopped talking even in a noisy room.
+    vad_model = ROOT / "models" / "silero_vad.onnx"
+    if "stt" in state and vad_model.is_file():
+        try:
+            SpeechDetector(vad_model)  # load once now, so a broken file shows up here and not mid-conversation
+            state["vad"] = vad_model
+        except Exception:
+            log.exception("Voice detection failed to load; listening falls back to loudness")
     # The Mentor companion's memory. Only the Mentor mode uses it; if it can't open, the other modes still work.
     mentor = create_service(os.environ.get("MENTOR_DB") or ROOT / "data" / "mentor.db", complete_json, embed)
     state["mentor"] = mentor
@@ -141,6 +150,7 @@ async def options():
         "speed": {"default": SPEED, "min": SPEED_RANGE[0], "max": SPEED_RANGE[1]},
         "pause": {"default": MAX_PAUSE, "min": PAUSE_RANGE[0], "max": PAUSE_RANGE[1]},
         "stt": "stt" in state,
+        "vad": "vad" in state,
     }
 
 
@@ -172,6 +182,25 @@ class Connection:
         self.id = uuid.uuid4().hex  # identifies this tab's mentor session
         self.task: asyncio.Task | None = None
         self.lock = asyncio.Lock()
+        self.vad: SpeechDetector | None = None  # this tab's voice detector, made when it first listens
+        self.speaking = False                   # what the detector last told the tab
+
+    async def listen(self) -> None:
+        """A new recording starts: forget the last one."""
+        if self.vad is None and state.get("vad"):
+            self.vad = SpeechDetector(state["vad"])
+        if self.vad:
+            self.vad.reset()
+        self.speaking = False
+
+    async def hear(self, data: bytes) -> None:
+        """A block of live mic audio (16 kHz float32): tell the tab whenever speech starts or stops."""
+        if self.vad is None or len(data) % 4:
+            return
+        speaking = self.vad.feed(np.frombuffer(data, dtype="<f4"))  # about 1 ms per block
+        if speaking != self.speaking:
+            self.speaking = speaking
+            await self.send({"type": "vad", "speech": speaking})
 
     async def send(self, msg: dict) -> None:
         async with self.lock:
@@ -250,7 +279,16 @@ async def ws_endpoint(ws: WebSocket):
     conn = Connection(ws)
     try:
         while True:
-            msg = await ws.receive_json()
+            frame = await ws.receive()
+            if frame["type"] == "websocket.disconnect":
+                raise WebSocketDisconnect(frame.get("code", 1000))
+            if frame.get("bytes") is not None:  # live mic audio while listening
+                await conn.hear(frame["bytes"])
+                continue
+            msg = json.loads(frame.get("text") or "{}")
+            if msg.get("type") == "listen":
+                await conn.listen()
+                continue
             if msg.get("type") in ("chat", "recap"):
                 mode, history = msg.get("mode", "practice"), msg.get("history") or []
                 on_reply = None

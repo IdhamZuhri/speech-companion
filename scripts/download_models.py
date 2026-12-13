@@ -1,4 +1,4 @@
-"""Download the voice (Kokoro) and speech-to-text (Parakeet) models into ./models (run once)."""
+"""Download the voice (Kokoro), speech-to-text (Parakeet) and voice detection (Silero) models into ./models."""
 from pathlib import Path
 import shutil
 import sys
@@ -16,6 +16,9 @@ KOKORO_FILES = ["kokoro-v1.0.onnx", "voices-v1.0.bin"]
 PARAKEET_NAME = "sherpa-onnx-nemo-parakeet-unified-en-0.6b-int8-non-streaming"
 PARAKEET_URL = f"https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/{PARAKEET_NAME}.tar.bz2"
 PARAKEET_DIR = MODELS / "parakeet"
+# Silero VAD (2 MB): tells your voice from fan, typing and room noise, so the companion knows when you stop.
+VAD_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
+VAD_FILE = MODELS / "silero_vad.onnx"
 
 
 def fetch(url: str, dest: Path) -> None:
@@ -55,6 +58,15 @@ def get_parakeet() -> None:
     print("done    parakeet")
 
 
+def get_vad() -> None:
+    if VAD_FILE.exists() and VAD_FILE.stat().st_size > 0:
+        print("ok      silero_vad.onnx (voice detection)")
+        return
+    print("get     silero_vad.onnx (voice detection, 2 MB) ...", flush=True)
+    fetch(VAD_URL, VAD_FILE)
+    print("done    silero_vad.onnx")
+
+
 def main() -> int:
     MODELS.mkdir(exist_ok=True)
     get_kokoro()
@@ -62,6 +74,10 @@ def main() -> int:
         get_parakeet()
     except Exception as e:  # the app still works without it: type, or use a dictation app
         print(f"[setup] Could not download the speech-to-text model now ({e}); the mic button will be off.")
+    try:
+        get_vad()
+    except Exception as e:  # falls back to loudness, which is fooled by a noisy room
+        print(f"[setup] Could not download the voice detection model now ({e}); try again next start.")
     return 0
 
 

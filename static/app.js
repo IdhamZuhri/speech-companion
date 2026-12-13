@@ -39,7 +39,7 @@ let options = { scenarios: [], begin: "", speed: { default: 1.15, min: 0.8, max:
                 pause: { default: 0.12, min: 0.04, max: 0.4 } };
 
 // Voice and correction settings, remembered in this browser.
-const settings = Object.assign({ speed: null, pause: null, correction: "gentle" },
+const settings = Object.assign({ speed: null, pause: null, correction: "gentle", patience: "patient" },
                                JSON.parse(localStorage.settings || "{}"));
 const saveSettings = () => { localStorage.settings = JSON.stringify(settings); };
 const CORRECTION_HELP = {
@@ -55,18 +55,20 @@ function setState(state, text) {
   presence?.setState(state);
 }
 function idleStatus() {
-  if (mic.recording) return setState("listening", "Listening");
+  if (mic.recording) return setState("listening", mic.ending ? "Replying soon" : "Listening");
   if (mic.busy) return setState("thinking", "Transcribing");
   if (ws?.readyState !== WebSocket.OPEN) return setState("error", "Reconnecting to the companion…");
   if (player.playing) return setState("speaking", "Speaking");
   if (current && !current.done) return setState("thinking", "Thinking");
-  setState("ready", "Listening for you");
+  setState("ready", "Ready");
+  if (mic.handsFree) scheduleListen();  // conversation mode: the companion is done, so listen again
 }
 
 // ---------- audio: chunks in order, back to back, with a level meter for the companion visual ----------
 const player = {
-  ctx: null, analyser: null, queue: new Map(), next: 0, turn: -1, sources: new Set(), endAt: 0,
+  ctx: null, analyser: null, queue: new Map(), next: 0, turn: -1, sources: new Set(), endAt: 0, decoding: 0,
   get playing() { return this.sources.size > 0; },
+  get quiet() { return !this.playing && !this.decoding && !this.queue.size; },  // nothing playing or about to
   ensure() {
     if (!this.ctx) {
       this.ctx = new AudioContext();
@@ -86,7 +88,9 @@ const player = {
     if (t !== this.turn) return;
     this.ensure();
     const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-    const buf = await this.ctx.decodeAudioData(bytes.buffer);
+    let buf;
+    this.decoding++;
+    try { buf = await this.ctx.decodeAudioData(bytes.buffer); } finally { this.decoding--; }
     if (t !== this.turn) return;  // turn changed while decoding
     this.queue.set(seq, buf);
     this.pump();
@@ -111,19 +115,59 @@ const player = {
 
 // ---------- built-in speech-to-text: record the mic, the server transcribes it word for word ----------
 // Audio is sent at the mic's own rate; the server resamples it properly. Nothing rewrites the words.
-// To keep the wait after release short, speech is transcribed while you talk: at each real pause
-// (silence, never mid-word) the part so far goes to the server, so on release only the last bit is left.
+// Two ways to talk:
+//  - Tap (Right Ctrl or the mic): conversation mode. The mic stays on, the companion replies when you've
+//    finished, then listens again. Tap while you're talking to get the reply right away.
+//  - Hold: push-to-talk. Release sends.
+// To keep the wait short, speech is transcribed while you talk: at each real pause (silence, never
+// mid-word) the part so far goes to the server, so on release only the last bit is left.
+const VAD_RATE = 16000;         // the mic runs at the rate the voice detector and speech model hear
 const PREROLL_S = 0.5;          // audio kept from just before the press, so the first word is never cut
 const MIN_S = 0.3, MAX_S = 180; // shorter is ignored as an accidental tap; longer stops on its own
-const HOLD_MS = 350;            // held longer than this = push-to-talk (release sends); a tap toggles
+const HOLD_MS = 350;            // held longer than this = push-to-talk; shorter = a tap
 const MIC_IDLE_MS = 5 * 60 * 1000;  // release the mic after this long unused
 const PAUSE_S = 0.7;            // silence this long ends a part...
 const MIN_VOICED_S = 0.5;       // ...once the part holds at least this much speech
+const SPOKE_S = 0.3;            // this much speech counts as "you said something"
+const AUTO_OFF_S = 60;          // conversation mode stops listening after this long with no speech
+const LISTEN_AGAIN_MS = 350;    // after the companion's voice ends, wait this long so its echo has died away
+const COUNTDOWN_FROM_S = 0.6;   // the reply countdown ring appears after this much silence (longer than a breath)
+
+// Seconds of silence before the companion replies, by how finished your last words sound.
+// "done" ends with . ? or !, "unfinished" ends mid-thought (and, because, the…), "maybe" is anything else.
+const PATIENCE = {
+  quick:   { done: 0.8, maybe: 1.5, unfinished: 2.5 },
+  normal:  { done: 1.2, maybe: 2.2, unfinished: 4 },
+  patient: { done: 1.8, maybe: 3.5, unfinished: 7 },
+};
+const PATIENCE_HELP = {
+  quick: "Replies soon after you stop. For fluent, quick back-and-forth.",
+  normal: "Gives you a moment to gather your thoughts.",
+  patient: "Waits through long pauses, longest when you stop mid-sentence.",
+};
+// Words a finished sentence rarely ends on: stopping here means you're still thinking.
+const TRAILING = new Set(("and but or because then also the a an to of in on at for with from into about my your " +
+  "his her our their its is are was were am i we they if when while which who whose um uh er").split(" "));
+
+function howFinished(text) {
+  const t = text.trim();
+  if (!t) return "maybe";
+  if (/[?!]["”']?$/.test(t)) return "done";
+  const last = t.split(/\s+/).pop().toLowerCase().replace(/[^a-z']/g, "");
+  if (TRAILING.has(last) || /,$/.test(t)) return "unfinished";
+  return /\.["”']?$/.test(t) ? "done" : "maybe";
+}
+
 const mic = {
   enabled: false, ctx: null, stream: null, analyser: null, ring: [], busy: false, idleTimer: null, cancelled: false,
-  seg: null,      // the part being recorded: {chunks, voiced, silent, peak} (voiced/silent in samples)
-  parts: [],      // promises of the text of parts already sent, in order
-  samples: 0, floor: Infinity,  // total recorded; quietest block heard (the room's noise level)
+  handsFree: false,  // conversation mode is on
+  seg: null,         // the part being recorded: {chunks, voiced, silent, peak} (voiced/silent in samples)
+  parts: [],         // promises of the text of parts already sent, in order
+  samples: 0, floor: Infinity,  // total recorded; the room's noise level (kept between recordings)
+  heard: 0, quiet: 0,           // speech in this recording; silence since the last speech (samples)
+  finish: null,                 // howFinished() of the words before the current pause, once known
+  ending: false,                // the reply countdown is showing
+  vadLive: false, voice: false, // the server's voice detector is hearing this recording; is it hearing speech
   get recording() { return this.seg !== null; },
   async open() {
     if (this.stream) return;
@@ -131,15 +175,17 @@ const mic = {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: {
       channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: true } });
     try {
-      const ctx = new AudioContext();
+      // 16 kHz is what the speech models hear: the browser resamples cleanly and uploads are small.
+      let ctx = new AudioContext({ sampleRate: VAD_RATE }), src;
+      try { src = ctx.createMediaStreamSource(stream); }
+      catch { ctx.close(); ctx = new AudioContext(); src = ctx.createMediaStreamSource(stream); }  // browsers that can't resample a mic
       await ctx.audioWorklet.addModule("/static/recorder-worklet.js");
-      const src = ctx.createMediaStreamSource(stream);
       const node = new AudioWorkletNode(ctx, "recorder");
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 512; analyser.smoothingTimeConstant = 0.6;
       src.connect(analyser); src.connect(node);
       node.port.onmessage = (e) => this.onBlock(e.data);
-      Object.assign(this, { ctx, stream, analyser, ring: [] });
+      Object.assign(this, { ctx, stream, analyser, ring: [], floor: Infinity });
     } catch (e) { stream.getTracks().forEach((t) => t.stop()); throw e; }
   },
   onBlock(block) {
@@ -148,15 +194,23 @@ const mic = {
       let sum = 0;
       for (let i = 0; i < block.length; i++) sum += block[i] * block[i];
       const rms = Math.sqrt(sum / block.length);
-      this.floor = Math.max(Math.min(this.floor, rms), 5e-4);
+      // The room's noise level: the quietest recent block, allowed to creep up slowly if the room gets louder.
+      this.floor = Math.max(Math.min(this.floor * 1.002, rms), 5e-4);
       seg.peak = Math.max(seg.peak, rms);
-      // Silent = near the room's noise level and far below this part's speech. Unsure counts as speech,
-      // so a soft word is never treated as a pause; at worst a part just runs on until release.
+      // Where to cut a part: near the noise level AND far below this part's speech. Unsure counts as
+      // speech, so a soft word is never cut; at worst a part just runs on a little longer.
       const silent = rms < Math.max(this.floor * 3, 0.004) && rms < seg.peak * 0.15;
+      // Whether you're talking at all (for turn-taking). The voice detector tells a voice from fan
+      // and typing noise; loudness is only a fallback, and a noisy room fools it.
+      if (this.vadLive && ws?.readyState === WebSocket.OPEN) ws.send(block); else this.vadLive = false;
+      const speech = this.vadLive ? this.voice : rms > Math.max(this.floor * 4, 0.006);
+      const pause = this.vadLive ? !this.voice : silent;
       seg.chunks.push(block); this.samples += block.length;
-      if (silent) seg.silent += block.length; else { seg.voiced += block.length; seg.silent = 0; }
+      if (pause) seg.silent += block.length; else { seg.voiced += block.length; seg.silent = 0; }
+      if (speech) { this.heard += block.length; this.quiet = 0; this.finish = null; } else this.quiet += block.length;
       if (seg.voiced >= MIN_VOICED_S * rate && seg.silent >= PAUSE_S * rate) splitAtPause();
-      if (this.samples > MAX_S * rate) stopRecording();
+      if (this.samples > MAX_S * rate) return stopRecording();
+      if (this.handsFree) checkTurnEnd();
     } else {
       this.ring.push(block);
       let n = this.ring.reduce((s, b) => s + b.length, 0);
@@ -177,16 +231,47 @@ function micError(e) {
   return "Couldn't open the microphone: " + (e?.message || e);
 }
 
+// Conversation mode: has the user finished their turn?
+function checkTurnEnd() {
+  const rate = mic.ctx.sampleRate;
+  if (mic.heard < SPOKE_S * rate) {  // nothing said yet
+    if (mic.samples > AUTO_OFF_S * rate) stopHandsFree("Stopped listening. Tap the mic to talk");
+    return;
+  }
+  const need = PATIENCE[settings.patience][mic.finish || "maybe"] * rate;
+  showCountdown(mic.quiet >= COUNTDOWN_FROM_S * rate ? mic.quiet / need : 0);
+  if (mic.quiet >= need) stopRecording();
+}
+
+function showCountdown(progress) {
+  micBtn.style.setProperty("--wait", Math.min(progress, 1).toFixed(3));
+  const ending = progress > 0;
+  if (ending === mic.ending) return;
+  mic.ending = ending;
+  document.body.classList.toggle("ending", ending);
+  idleStatus();
+}
+
 async function startRecording() {
   mic.cancelled = false;
-  try { await mic.open(); } catch (e) { setState("error", micError(e)); return; }
+  try { await mic.open(); } catch (e) { stopHandsFree(); setState("error", micError(e)); return; }
   if (mic.ctx.state === "suspended") await mic.ctx.resume();
   if (mic.recording || mic.cancelled) return;
-  if (player.playing || (current && !current.done)) stopReply();  // talking over the companion interrupts it
+  clearTimeout(listenTimer);
+  // The last half second may hold the companion's own voice: only keep it if it was silent.
+  const preroll = player.quiet ? mic.ring : [];
+  if (!player.quiet || (current && !current.done)) stopReply();  // talking over the companion interrupts it
   clearTimeout(mic.idleTimer);
-  mic.parts = []; mic.floor = Infinity;
-  mic.seg = { chunks: mic.ring, voiced: 0, silent: 0, peak: 0 };
-  mic.samples = mic.ring.reduce((s, b) => s + b.length, 0); mic.ring = [];
+  Object.assign(mic, { parts: [], heard: 0, quiet: 0, finish: null, ring: [],
+                       seg: { chunks: preroll, voiced: 0, silent: 0, peak: 0 },
+                       samples: preroll.reduce((s, b) => s + b.length, 0) });
+  // Let the server's voice detector hear along (needs the 16 kHz mic it was trained on).
+  mic.voice = false;
+  mic.vadLive = Boolean(options.vad) && mic.ctx.sampleRate === VAD_RATE && ws?.readyState === WebSocket.OPEN;
+  if (mic.vadLive) {
+    ws.send(JSON.stringify({ type: "listen" }));
+    preroll.forEach((b) => ws.send(b));
+  }
   document.body.classList.add("recording");
   idleStatus();
 }
@@ -204,56 +289,91 @@ async function transcribeChunks(chunks, rate) {
 }
 
 // A pause: send the part so far, cut in the middle of the silence, and keep recording into a new part.
+// Its words also tell conversation mode how finished the sentence sounds.
 function splitAtPause() {
-  const seg = mic.seg, rate = mic.ctx.sampleRate;
+  const seg = mic.seg, rate = mic.ctx.sampleRate, heard = mic.heard;
   let keep = seg.silent / 2;  // the second half of the silence leads into the next part
   const next = [];
   while (keep > 0 && seg.chunks.length) { const c = seg.chunks.pop(); next.unshift(c); keep -= c.length; }
   const part = transcribeChunks(seg.chunks, rate);
-  part.catch(() => {});  // reported when the recording ends
+  part.then((text) => { if (mic.recording && mic.heard === heard) mic.finish = howFinished(text); }, () => {});
   mic.parts.push(part);
   mic.seg = { chunks: next, voiced: 0, silent: 0, peak: 0 };
+}
+
+function endRecording() {
+  mic.seg = null; mic.parts = [];
+  showCountdown(0);
+  document.body.classList.remove("recording");
+  mic.idleTimer = setTimeout(() => mic.close(), MIC_IDLE_MS);
 }
 
 // Throw the recording away without sending anything (parts already sent are ignored).
 function cancelRecording() {
   mic.cancelled = true;  // also stops a recording that is still starting up
   if (!mic.recording) return;
-  mic.seg = null; mic.parts = [];
-  document.body.classList.remove("recording");
-  mic.idleTimer = setTimeout(() => mic.close(), MIC_IDLE_MS);
+  endRecording();
   idleStatus();
 }
 
 async function stopRecording() {
   if (!mic.recording) return;
-  const seg = mic.seg, rate = mic.ctx.sampleRate, parts = mic.parts;
-  mic.seg = null; mic.parts = [];
-  document.body.classList.remove("recording");
-  mic.idleTimer = setTimeout(() => mic.close(), MIC_IDLE_MS);
-  if (mic.samples < MIN_S * rate) return idleStatus();
+  const seg = mic.seg, rate = mic.ctx.sampleRate, parts = mic.parts, spoke = mic.heard >= SPOKE_S * rate;
+  endRecording();
+  if (!spoke && mic.samples < MIN_S * rate) return idleStatus();
   // The last part, unless it's only the silence after the final pause.
   if (seg.voiced > 0 || !parts.length) parts.push(transcribeChunks(seg.chunks, rate));
   mic.busy = true; document.body.classList.add("transcribing"); idleStatus();
   let text = "", error = null;
   try { text = (await Promise.all(parts)).filter(Boolean).join(" "); } catch (e) { error = e; }
   mic.busy = false; document.body.classList.remove("transcribing");
-  if (error) return setState("error", "Couldn't transcribe: " + error.message);
-  if (!text) return setState("ready", "Didn't catch that. Try again");
+  if (error) { stopHandsFree(); return setState("error", "Couldn't transcribe: " + error.message); }
+  if (!text) { setState("ready", "Didn't catch that. Try again"); if (mic.handsFree) scheduleListen(); return; }
   send(`${input.value.trim()} ${text}`);  // keeps anything already typed in the box
 }
 
-// Press: start (or, if already recording, stop). Release: stop only if it was held (push-to-talk).
+// Conversation mode: listen again once the companion has finished (and its voice has died away).
+let listenTimer = null;
+function scheduleListen() {
+  clearTimeout(listenTimer);
+  listenTimer = setTimeout(() => {
+    const free = !mic.recording && !mic.busy && player.quiet && (!current || current.done);
+    if (mic.handsFree && free && ws?.readyState === WebSocket.OPEN) startRecording();
+  }, LISTEN_AGAIN_MS);
+}
+
+function startHandsFree() {
+  mic.handsFree = true;
+  document.body.classList.add("hands-free");
+}
+function stopHandsFree(message) {
+  mic.handsFree = false;
+  clearTimeout(listenTimer);
+  document.body.classList.remove("hands-free");
+  cancelRecording();
+  if (message) setState("ready", message); else idleStatus();
+}
+
+// Press: start talking (interrupting the companion), or while listening, reply now / stop.
+// Release: after a hold, send (push-to-talk); after a tap, keep listening (conversation mode).
 let micPressedAt = 0;
 function micDown() {
   if (!mic.enabled || mic.busy) return;
-  if (mic.recording) { micPressedAt = 0; stopRecording(); return; }
+  if (mic.recording) {
+    micPressedAt = 0;
+    if (mic.heard >= SPOKE_S * mic.ctx.sampleRate) stopRecording();  // "I'm done": reply now
+    else stopHandsFree("Didn't hear you speak. Stopped listening");  // nothing said: stop listening
+    return;
+  }
   micPressedAt = performance.now();
   startRecording();
 }
 function micUp() {
-  if (mic.recording && micPressedAt && performance.now() - micPressedAt > HOLD_MS) stopRecording();
+  if (!micPressedAt) return;
+  const held = performance.now() - micPressedAt > HOLD_MS;
   micPressedAt = 0;
+  if (held) { if (mic.recording) stopRecording(); }
+  else startHandsFree();
 }
 
 // Live voice data for the companion visual: loudness (rms) and frequency bins.
@@ -388,6 +508,7 @@ function finishCurrent() {
 // Start a reply from the companion: "chat" continues the conversation, "recap" summarizes it.
 function request(kind) {
   if (ws?.readyState !== WebSocket.OPEN) { setState("error", "Not connected to the companion yet."); return false; }
+  if (mic.recording) cancelRecording();  // typed or tapped while listening: listen again after the reply
   finishCurrent();
   turn++;
   player.ensure();
@@ -449,6 +570,7 @@ function connect() {
   ws.onclose = () => { idleStatus(); setTimeout(connect, 1500); };
   ws.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
+    if (msg.type === "vad") { mic.voice = msg.speech; return; }  // the voice detector: speech started / stopped
     if (!current || msg.turn !== current.turn) return;   // stale reply
     if (msg.type === "token") {
       current.text += msg.text;
@@ -567,6 +689,15 @@ document.querySelectorAll("#correction button").forEach((b) => b.addEventListene
   settings.correction = b.dataset.v; saveSettings(); paintCorrection();
 }));
 
+function paintPatience() {
+  document.querySelectorAll("#patience button").forEach((b) =>
+    b.setAttribute("aria-checked", b.dataset.v === settings.patience));
+  $("#patience-help").textContent = PATIENCE_HELP[settings.patience];
+}
+document.querySelectorAll("#patience button").forEach((b) => b.addEventListener("click", () => {
+  settings.patience = b.dataset.v; saveSettings(); paintPatience();
+}));
+
 function stopReply() {
   ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "stop" }));
   finishCurrent();
@@ -574,7 +705,7 @@ function stopReply() {
 }
 $("#stop").addEventListener("click", () => { stopReply(); input.focus(); });
 
-// Mic: hold the button or Right Ctrl to talk and release to send, or tap once to start and again to send.
+// Mic: tap the button or Right Ctrl for conversation mode, or hold it to talk and release to send.
 const micBtn = $("#mic");
 micBtn.addEventListener("pointerdown", (e) => {
   if (e.button !== 0) return;
@@ -601,7 +732,11 @@ document.addEventListener("keydown", (e) => {
 document.addEventListener("keyup", (e) => {
   if (e.code === "ControlRight" && speakKeyHeld) { speakKeyHeld = false; micUp(); }
 });
-addEventListener("blur", micUp);  // a hold can't be released while the window is in the background
+addEventListener("blur", micUp);
+document.addEventListener("keydown", (e) => {
+  const panelOpen = !panel.hidden || !voiceMenu.hidden || !memory.hidden;
+  if (e.key === "Escape" && mic.handsFree && !panelOpen) stopHandsFree("Stopped listening");
+});  // a hold can't be released while the window is in the background
 
 $("#new").addEventListener("click", () => {
   ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "stop" }));
@@ -725,11 +860,13 @@ async function loadOptions() {
   bindSlider("speed", "speed", (v) => v.toFixed(2) + "×");
   bindSlider("pause", "pause", (v) => v.toFixed(2) + " s");
   paintCorrection();
+  if (!PATIENCE[settings.patience]) settings.patience = "patient";
+  paintPatience();
   mic.enabled = !!options.stt && !!navigator.mediaDevices?.getUserMedia;
   document.body.classList.toggle("has-mic", mic.enabled);
   if (mic.enabled) {
-    input.placeholder = innerWidth < 600 ? "Speak or type…" : "Hold Right Ctrl to speak, or type…";
-    $("#hint").innerHTML = "Hold <kbd>Right Ctrl</kbd> or the mic to speak, and release to send · typed words send with <kbd>Enter</kbd>";
+    input.placeholder = innerWidth < 600 ? "Speak or type…" : "Tap Right Ctrl to talk, or type…";
+    $("#hint").innerHTML = "Tap <kbd>Right Ctrl</kbd> or the mic to talk · it replies when you finish · tap again to reply now · <kbd>Esc</kbd> stops listening";
   }
   if (!history.length) showEmpty();  // re-render so the role-play buttons appear
 }

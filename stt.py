@@ -1,4 +1,4 @@
-"""Speech-to-text: NVIDIA Parakeet (English) through sherpa-onnx, on the CPU.
+"""Speech-to-text: NVIDIA Parakeet (English) through sherpa-onnx, on the CPU, plus Silero voice detection.
 
 Returns exactly what was heard. Nothing rewrites or "cleans up" the words, because Speaking practice
 depends on the companion seeing the user's real mistakes.
@@ -14,6 +14,7 @@ TAIL_PAD = 0.4               # silence added at the end so the last word is neve
 QUIET_PEAK, TARGET_PEAK = 0.1, 0.5  # quiet recordings are turned up towards this peak...
 MAX_GAIN = 8.0                       # ...but never so far that background noise starts to sound like words
 
+VAD_RATE = 16000             # the voice detector hears 16 kHz audio only
 MODEL_FILES = ("encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt")
 
 
@@ -52,3 +53,34 @@ class STT:
             stream.accept_waveform(rate, x)
             self._rec.decode_stream(stream)
             return stream.result.text.strip()
+
+
+class SpeechDetector:
+    """Is someone talking right now? Silero VAD, for one listener.
+
+    Loudness alone can't tell a voice from a laptop fan or typing (in a noisy room the fan can be
+    louder than a soft voice); this model can. Feed it the live mic, 16 kHz, in blocks of any size.
+    """
+
+    def __init__(self, model_path: Path):
+        import sherpa_onnx
+
+        config = sherpa_onnx.VadModelConfig(
+            silero_vad=sherpa_onnx.SileroVadModelConfig(
+                model=str(model_path), threshold=0.5,
+                min_speech_duration=0.15,  # shorter blips (a click, a cough) aren't speech
+                min_silence_duration=0.2,  # gaps between words don't end it
+                window_size=512, max_speech_duration=60),
+            sample_rate=VAD_RATE, num_threads=1)
+        self._vad = sherpa_onnx.VoiceActivityDetector(config, buffer_size_in_seconds=90)
+
+    def feed(self, samples: np.ndarray) -> bool:
+        """Add audio; True while speech is going on."""
+        x = np.clip(np.nan_to_num(np.asarray(samples, dtype=np.float32).ravel()), -1.0, 1.0)
+        self._vad.accept_waveform(x)
+        while not self._vad.empty():  # finished segments aren't needed, only the live state
+            self._vad.pop()
+        return bool(self._vad.is_speech_detected())
+
+    def reset(self) -> None:
+        self._vad.reset()

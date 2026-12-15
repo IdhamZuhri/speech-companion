@@ -803,10 +803,12 @@ document.addEventListener("keyup", (e) => {
   if (e.code === "ControlRight" && speakKeyHeld) { speakKeyHeld = false; micUp(); }
 });
 addEventListener("blur", micUp);
+// Capture phase: runs before the panels' own Esc handlers close them, so Esc that closes a panel
+// (Settings, the voice list, Memory) never also ends a hands-free conversation.
 document.addEventListener("keydown", (e) => {
-  const panelOpen = !panel.hidden || !voiceMenu.hidden || !memory.hidden;
+  const panelOpen = !panel.hidden || !memory.hidden;
   if (e.key === "Escape" && mic.handsFree && !panelOpen) stopHandsFree("Stopped listening");
-});  // a hold can't be released while the window is in the background
+}, true);  // a hold can't be released while the window is in the background
 
 $("#new").addEventListener("click", () => {
   ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify({ type: "stop" }));

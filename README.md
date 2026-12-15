@@ -24,7 +24,7 @@ A small voice detector (Silero VAD) tells your voice from fan, typing and room n
 
 ### Extras
 - **Role-play** (Speaking practice): pick a real situation on the start screen: *Meeting someone new*, *Ordering food*, *Travel & directions*, *Job interview*, *Work meeting* or *Phone call for help*. The companion speaks first, in character. Edit or add situations in `SCENARIOS` in `llm.py`.
-- **Settings** (sliders icon): voice speed, pause between phrases, correction strength, and **Wait before replying**. For corrections, *Off* means none, *Gentle* means at most one per reply, and *Coach* means up to three, each with a reason. For waiting, *Quick*, *Normal* or *Patient* (the default) sets how long it waits through your pauses. Settings are remembered in your browser.
+- **Settings** (sliders icon): the voice (press play to hear each one), voice speed, pause between phrases, correction strength, and **Wait before replying**. For corrections, *Off* means none, *Gentle* means at most one per reply, and *Coach* means up to three, each with a reason. For waiting, *Quick*, *Normal* or *Patient* (the default) sets how long it waits through your pauses. Settings are remembered in your browser.
 - **Session recap** (sparkle icon): a short summary of the session. In practice mode it covers what went well, mistakes to watch, useful phrases and next time. In think mode it covers the main idea, assumptions, open questions and the next step.
 
 ### Speech-to-text

@@ -695,13 +695,18 @@ $("#recap").addEventListener("click", () => {
 // ---------- settings panel ----------
 const panel = $("#settings"), settingsBtn = $("#settings-btn");
 function openPanel(open) {
+  if (!open) openVoiceMenu(false, false);  // the voice list lives inside Settings
   panel.hidden = !open;
   settingsBtn.setAttribute("aria-expanded", open);
   if (!open) input.focus();
 }
 settingsBtn.addEventListener("click", (e) => { e.stopPropagation(); openVoiceMenu(false, false); openPanel(panel.hidden); });
 document.addEventListener("click", (e) => { if (!panel.hidden && !panel.contains(e.target)) openPanel(false); });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !panel.hidden) openPanel(false); });
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape" || panel.hidden) return;
+  if (!voiceMenu.hidden) { openVoiceMenu(false, false); voiceBtn.focus(); }  // Esc closes the voice list first
+  else openPanel(false);
+});
 
 function bindSlider(id, key, format) {
   const el = $("#" + id), out = $("#" + id + "-out"), range = options[key];
@@ -880,11 +885,10 @@ function openVoiceMenu(open, refocus = true) {
   voiceMenu.hidden = !open;
   voiceBtn.setAttribute("aria-expanded", open);
   if (open) {
-    openPanel(false);
     focusOption(voiceMenu.querySelector('[aria-selected="true"]') || options_()[0]);
   } else {
     sampleAudio?.pause();
-    if (refocus) input.focus();
+    if (refocus) voiceBtn.focus();  // stay in Settings after choosing
   }
 }
 
@@ -908,7 +912,10 @@ voiceMenu.addEventListener("keydown", (e) => {
   else if (e.key === "End") { e.preventDefault(); focusOption(opts[opts.length - 1]); }
   else if (e.key === "Enter" && i >= 0) { e.preventDefault(); chooseVoice(opts[i].dataset.voice); }
   else if (e.key === " " && i >= 0) { e.preventDefault(); playSample(opts[i].dataset.voice, opts[i].querySelector(".sample")); }
-  else if (e.key === "Escape" || e.key === "Tab") { e.preventDefault(); openVoiceMenu(false, false); voiceBtn.focus(); }
+  else if (e.key === "Escape" || e.key === "Tab") {
+    e.preventDefault(); e.stopPropagation();  // close only the list, not Settings
+    openVoiceMenu(false, false); voiceBtn.focus();
+  }
 });
 document.addEventListener("click", () => openVoiceMenu(false, false));
 

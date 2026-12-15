@@ -99,4 +99,13 @@ def test_memory_button_is_text_and_mentor_only():
 def test_ui_files_have_no_emoji():
     for f in ["index.html", "style.css", "app.js", "companion.js"]:
         text = (ROOT / "static" / f).read_text(encoding="utf-8")
-        assert not re.search(r"[\U0001F300-\U0001FAFF☀-➿]", text), f
+        assert not re.search(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", text), f
+
+
+def test_voice_picker_lives_in_settings():
+    assert "settings" in ancestors("voice-btn") and "settings" in ancestors("voice-menu")
+    assert first_field_label_in("settings") == "Voice"
+
+
+def test_topbar_action_order():
+    assert action_ids() == ["recap", "memory-btn", "new", "settings-btn"]

@@ -25,7 +25,6 @@
     <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></symbol>
     <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></symbol>
     <symbol id="i-chev" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
-    <symbol id="i-wave" viewBox="0 0 24 24"><path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
     <symbol id="i-triangle" viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5L8 5.5Z"/></symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
@@ -48,15 +47,6 @@
     </div>
 
     <div class="actions">
-      <button id="voice-btn" class="select" aria-haspopup="listbox" aria-expanded="false"
-              aria-controls="voice-menu" title="Voice">
-        <svg class="ico" aria-hidden="true"><use href="#i-wave"/></svg>
-        <span class="sr-only">Voice:</span>
-        <span id="voice-name" class="voice-name">Heart</span>
-        <span id="voice-tag" class="voice-tag">US</span>
-        <svg class="ico chev" aria-hidden="true"><use href="#i-chev"/></svg>
-      </button>
-      <div id="voice-menu" class="panel voice-menu" role="listbox" aria-label="Voice" tabindex="-1" hidden></div>
       <button id="recap" class="icon-btn" aria-label="Session recap" title="Session recap" disabled>
         <svg class="ico" aria-hidden="true"><use href="#i-recap"/></svg>
       </button>
@@ -71,6 +61,16 @@
       </button>
 
       <div id="settings" class="panel" role="dialog" aria-label="Settings" hidden>
+        <div class="field voice-field">
+          <div class="field-head"><span id="voice-label">Voice</span><small>Press play to hear one</small></div>
+          <button id="voice-btn" class="select" aria-haspopup="listbox" aria-expanded="false"
+                  aria-controls="voice-menu" aria-labelledby="voice-label voice-name voice-tag">
+            <span id="voice-name" class="voice-name">Heart</span>
+            <span id="voice-tag" class="voice-tag">US</span>
+            <svg class="ico chev" aria-hidden="true"><use href="#i-chev"/></svg>
+          </button>
+          <div id="voice-menu" class="voice-menu" role="listbox" aria-labelledby="voice-label" tabindex="-1" hidden></div>
+        </div>
         <div class="field">
           <div class="field-head"><label for="speed">Voice speed</label><output id="speed-out" for="speed"></output></div>
           <input type="range" id="speed" step="0.05">

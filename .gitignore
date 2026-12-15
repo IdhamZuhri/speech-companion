@@ -15,3 +15,6 @@ desktop.ini
 
 # Mentor memory (personal data, stays on this PC)
 data/
+
+# Brainstorming mockups and plan scratch
+.superpowers/

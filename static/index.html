@@ -28,7 +28,6 @@
     <symbol id="i-wave" viewBox="0 0 24 24"><path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
     <symbol id="i-triangle" viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5L8 5.5Z"/></symbol>
-    <symbol id="i-brain" viewBox="0 0 24 24"><path d="M9 4a3 3 0 0 0-3 3 3 3 0 0 0-2 5 3 3 0 0 0 2 5 3 3 0 0 0 3 3 2.5 2.5 0 0 0 3-1V5a2.5 2.5 0 0 0-3-1Z"/><path d="M15 4a3 3 0 0 1 3 3 3 3 0 0 1 2 5 3 3 0 0 1-2 5 3 3 0 0 1-3 3 2.5 2.5 0 0 1-3-1"/><path d="M12 9h2.5M12 14h3"/></symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
     <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></symbol>
     <symbol id="i-recap" viewBox="0 0 24 24"><path d="M12 3l1.8 4.6L18.5 9l-4.7 1.4L12 15l-1.8-4.6L5.5 9l4.7-1.4L12 3Z"/><path d="M18 15l.9 2.1L21 18l-2.1.9L18 21l-.9-2.1L15 18l2.1-.9L18 15Z"/></symbol>
@@ -43,9 +42,9 @@
 
     <div class="modes" role="radiogroup" aria-label="Conversation mode">
       <span class="modes-thumb" aria-hidden="true"></span>
-      <button data-mode="practice" role="radio" aria-checked="true"><span class="long">Speaking practice</span><span class="short">Practice</span></button>
-      <button data-mode="think" role="radio" aria-checked="false"><span class="long">Thinking out loud</span><span class="short">Think</span></button>
-      <button data-mode="mentor" role="radio" aria-checked="false">Mentor</button>
+      <button data-mode="practice" role="radio" aria-checked="true" title="Speaking practice" aria-label="Speaking practice">Practice</button>
+      <button data-mode="think" role="radio" aria-checked="false" title="Thinking out loud" aria-label="Thinking out loud">Think</button>
+      <button data-mode="mentor" role="radio" aria-checked="false" title="Mentor" aria-label="Mentor">Mentor</button>
     </div>
 
     <div class="actions">
@@ -61,16 +60,14 @@
       <button id="recap" class="icon-btn" aria-label="Session recap" title="Session recap" disabled>
         <svg class="ico" aria-hidden="true"><use href="#i-recap"/></svg>
       </button>
-      <button id="memory-btn" class="icon-btn mentor-only" aria-label="Memory" title="What your mentor remembers"
-              aria-expanded="false" aria-controls="memory">
-        <svg class="ico" aria-hidden="true"><use href="#i-brain"/></svg>
+      <button id="memory-btn" class="text-btn mentor-only" title="What your mentor remembers"
+              aria-expanded="false" aria-controls="memory">Memory</button>
+      <button id="new" class="icon-btn spin" aria-label="New conversation" title="New conversation">
+        <svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>
       </button>
       <button id="settings-btn" class="icon-btn" aria-label="Settings" title="Settings"
               aria-expanded="false" aria-controls="settings">
         <svg class="ico" aria-hidden="true"><use href="#i-sliders"/></svg>
-      </button>
-      <button id="new" class="icon-btn spin" aria-label="New conversation" title="New conversation">
-        <svg class="ico" aria-hidden="true"><use href="#i-plus"/></svg>
       </button>
 
       <div id="settings" class="panel" role="dialog" aria-label="Settings" hidden>

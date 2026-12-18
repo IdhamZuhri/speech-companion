@@ -173,3 +173,9 @@ def test_mentor_recap_and_check_in_skipped():
     msgs = build_recap_messages("mentor", history)
     assert "Key advice" in msgs[0]["content"] and "Watch out for" in msgs[0]["content"]
     assert CHECK_IN not in msgs[1]["content"] and "User: I skipped the gym." in msgs[1]["content"]
+
+
+def test_practice_corrections_ignore_capitals_and_punctuation():
+    for level in ("gentle", "coach"):
+        assert "Never correct capital letters" in practice_prompt(level)
+    assert "Never correct capital letters" not in practice_prompt("off")

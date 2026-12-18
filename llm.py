@@ -31,15 +31,20 @@ CORRECTIONS: dict[str, str] = {
     "off": "Do not correct their English at all. Just keep the conversation flowing naturally.",
     "gentle": (
         "If they made a grammar or word-choice mistake, pick the most important one and correct it "
-        "openly and kindly, quoting the better version, for example: "
-        "'Small tip: a more natural way to say that is \"I went to the market.\"' "
+        "openly and kindly. First quote the exact words they said that you are correcting, then give "
+        "the better version, for example: "
+        "'Small tip: you said \"I go to the market yesterday\", but a more natural way is "
+        "\"I went to the market yesterday.\"' "
+        "Never give only the corrected version without first quoting what they said. "
         "Give at most one correction per reply, and none if their English was fine."
     ),
     "coach": (
         "Act as a speaking coach. Check their last message carefully for: verb tense and form, "
         "articles (a, an, the), prepositions (for or since, in or on), word order, and missing words. "
-        "Correct up to three real mistakes, most important first. For each, quote the better version "
-        "and give a very short reason, for example: 'Say \"I went\", because it happened yesterday.' "
+        "Correct up to three real mistakes, most important first. For each, first quote the exact "
+        "words they said, then the better version, then a very short reason, for example: "
+        "'You said \"I go yesterday\"; say \"I went yesterday\", because it happened in the past.' "
+        "Never give only the corrected version without first quoting what they said. "
         "Only praise something that was actually correct; never call a mistake correct."
     ),
 }
@@ -103,6 +108,11 @@ def practice_prompt(correction: str = "gentle", scenario: str | None = None) -> 
         base = ("You are a warm, encouraging English speaking partner helping the user practise speaking. "
                 "Respond naturally to what they said, like a friendly conversation. ")
         end = "Always end with one follow-up question that keeps them talking. "
+    if correction != "off":
+        rule += (" This is speaking practice, so only correct things a listener would hear: grammar, "
+                 "word choice and word order. Never correct capital letters, punctuation or spelling, "
+                 "because those come from speech-to-text, not from the user. Also ignore words that look "
+                 "like the speech-to-text misheard them (for example \"resins\" for \"raisins\").")
     sentences = "3 to 6" if correction == "coach" else "2 to 4"
     return base + rule + " " + end + _spoken_rules(sentences)
 
